@@ -1,0 +1,26 @@
+[versions]
+java-core = "21"
+java-paper = "25"
+paper = "26.2.build.135-stable"
+paperweight = "2.0.0-beta.24"
+shadow = "9.6.1"
+run-paper = "3.1.0"
+annotations = "26.0.2"
+junit-bom = "6.0.0"
+trigger-engine = "1.0.0"
+fastminimessage = "2.0.0-beta.2"
+
+[libraries]
+paper-api = { module = "io.papermc.paper:paper-api", version.ref = "paper" }
+annotations = { module = "org.jetbrains:annotations", version.ref = "annotations" }
+junit-bom = { module = "org.junit:junit-bom", version.ref = "junit-bom" }
+junit-jupiter = { module = "org.junit.jupiter:junit-jupiter" }
+junit-platform-launcher = { module = "org.junit.platform:junit-platform-launcher" }
+trigger-engine-core = { module = "io.github.neoramm:trigger-engine", version.ref = "trigger-engine" }
+trigger-engine-paper = { module = "io.github.neoramm:trigger-engine-paper", version.ref = "trigger-engine" }
+fastminimessage = { module = "io.github.neoramm:fastminimessage", version.ref = "fastminimessage" }
+
+[plugins]
+paperweight-userdev = { id = "io.papermc.paperweight.userdev", version.ref = "paperweight" }
+shadow = { id = "com.gradleup.shadow", version.ref = "shadow" }
+run-paper = { id = "xyz.jpenilla.run-paper", version.ref = "run-paper" }

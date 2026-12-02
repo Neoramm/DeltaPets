@@ -26,11 +26,7 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.UnmodifiableView;
 
-import java.util.Collection;
-import java.util.List;
-import java.util.Objects;
-import java.util.Set;
-import java.util.UUID;
+import java.util.*;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -41,167 +37,167 @@ import java.util.function.Supplier;
  */
 public final class CoreDeltaPetsAPI implements DeltaPetsAPI {
 
-    private final ProviderRegistry providers;
-    private final Function<UUID, @Nullable PlayerPetProfile> profileLookup;
-    private final Supplier<PetCatalogLoader.Catalog> catalogSupplier;
-    private final Supplier<RaritiesConfig> raritiesSupplier;
-    private final Supplier<Set<String>> activeModulesSupplier;
-    private final Supplier<@Nullable TriggerEngine> triggerEngineSupplier;
-    private final Function<UUID, CompletableFuture<ItemStack>> eggPackager;
-    private final BiFunction<ItemStack, Set<String>, @Nullable SerializedPetData> eggReader;
+  private final ProviderRegistry providers;
+  private final Function<UUID, @Nullable PlayerPetProfile> profileLookup;
+  private final Supplier<PetCatalogLoader.Catalog> catalogSupplier;
+  private final Supplier<RaritiesConfig> raritiesSupplier;
+  private final Supplier<Set<String>> activeModulesSupplier;
+  private final Supplier<@Nullable TriggerEngine> triggerEngineSupplier;
+  private final Function<UUID, CompletableFuture<ItemStack>> eggPackager;
+  private final BiFunction<ItemStack, Set<String>, @Nullable SerializedPetData> eggReader;
 
-    /**
-     * Creates a public API facade backed by runtime state suppliers and provider registry.
-     */
-    public CoreDeltaPetsAPI(
-            final @NotNull ProviderRegistry providers,
-            final @NotNull Function<UUID, @Nullable PlayerPetProfile> profileLookup,
-            final @NotNull Supplier<PetCatalogLoader.Catalog> catalogSupplier,
-            final @NotNull Supplier<RaritiesConfig> raritiesSupplier,
-            final @NotNull Supplier<Set<String>> activeModulesSupplier,
-            final @NotNull Supplier<@Nullable TriggerEngine> triggerEngineSupplier,
-            final @NotNull Function<UUID, CompletableFuture<ItemStack>> eggPackager
-    ) {
-        this(
-                providers,
-                profileLookup,
-                catalogSupplier,
-                raritiesSupplier,
-                activeModulesSupplier,
-                triggerEngineSupplier,
-                eggPackager,
-                PetEggCodec::readFromBukkitItem
-        );
-    }
+  /**
+   * Creates a public API facade backed by runtime state suppliers and provider registry.
+   */
+  public CoreDeltaPetsAPI(
+    final @NotNull ProviderRegistry providers,
+    final @NotNull Function<UUID, @Nullable PlayerPetProfile> profileLookup,
+    final @NotNull Supplier<PetCatalogLoader.Catalog> catalogSupplier,
+    final @NotNull Supplier<RaritiesConfig> raritiesSupplier,
+    final @NotNull Supplier<Set<String>> activeModulesSupplier,
+    final @NotNull Supplier<@Nullable TriggerEngine> triggerEngineSupplier,
+    final @NotNull Function<UUID, CompletableFuture<ItemStack>> eggPackager
+  ) {
+    this(
+      providers,
+      profileLookup,
+      catalogSupplier,
+      raritiesSupplier,
+      activeModulesSupplier,
+      triggerEngineSupplier,
+      eggPackager,
+      PetEggCodec::readFromBukkitItem
+    );
+  }
 
-    /**
-     * Creates a public API facade with an explicit egg reader delegate for testing or custom item adapters.
-     */
-    public CoreDeltaPetsAPI(
-            final @NotNull ProviderRegistry providers,
-            final @NotNull Function<UUID, @Nullable PlayerPetProfile> profileLookup,
-            final @NotNull Supplier<PetCatalogLoader.Catalog> catalogSupplier,
-            final @NotNull Supplier<RaritiesConfig> raritiesSupplier,
-            final @NotNull Supplier<Set<String>> activeModulesSupplier,
-            final @NotNull Supplier<@Nullable TriggerEngine> triggerEngineSupplier,
-            final @NotNull Function<UUID, CompletableFuture<ItemStack>> eggPackager,
-            final @NotNull BiFunction<ItemStack, Set<String>, @Nullable SerializedPetData> eggReader
-    ) {
-        this.providers = Objects.requireNonNull(providers, "providers");
-        this.profileLookup = Objects.requireNonNull(profileLookup, "profileLookup");
-        this.catalogSupplier = Objects.requireNonNull(catalogSupplier, "catalogSupplier");
-        this.raritiesSupplier = Objects.requireNonNull(raritiesSupplier, "raritiesSupplier");
-        this.activeModulesSupplier = Objects.requireNonNull(activeModulesSupplier, "activeModulesSupplier");
-        this.triggerEngineSupplier = Objects.requireNonNull(triggerEngineSupplier, "triggerEngineSupplier");
-        this.eggPackager = Objects.requireNonNull(eggPackager, "eggPackager");
-        this.eggReader = Objects.requireNonNull(eggReader, "eggReader");
-    }
+  /**
+   * Creates a public API facade with an explicit egg reader delegate for testing or custom item adapters.
+   */
+  public CoreDeltaPetsAPI(
+    final @NotNull ProviderRegistry providers,
+    final @NotNull Function<UUID, @Nullable PlayerPetProfile> profileLookup,
+    final @NotNull Supplier<PetCatalogLoader.Catalog> catalogSupplier,
+    final @NotNull Supplier<RaritiesConfig> raritiesSupplier,
+    final @NotNull Supplier<Set<String>> activeModulesSupplier,
+    final @NotNull Supplier<@Nullable TriggerEngine> triggerEngineSupplier,
+    final @NotNull Function<UUID, CompletableFuture<ItemStack>> eggPackager,
+    final @NotNull BiFunction<ItemStack, Set<String>, @Nullable SerializedPetData> eggReader
+  ) {
+    this.providers = Objects.requireNonNull(providers, "providers");
+    this.profileLookup = Objects.requireNonNull(profileLookup, "profileLookup");
+    this.catalogSupplier = Objects.requireNonNull(catalogSupplier, "catalogSupplier");
+    this.raritiesSupplier = Objects.requireNonNull(raritiesSupplier, "raritiesSupplier");
+    this.activeModulesSupplier = Objects.requireNonNull(activeModulesSupplier, "activeModulesSupplier");
+    this.triggerEngineSupplier = Objects.requireNonNull(triggerEngineSupplier, "triggerEngineSupplier");
+    this.eggPackager = Objects.requireNonNull(eggPackager, "eggPackager");
+    this.eggReader = Objects.requireNonNull(eggReader, "eggReader");
+  }
 
-    @Override
-    public @Nullable PlayerPetProfile profile(final @NotNull UUID playerUuid) {
-        Objects.requireNonNull(playerUuid, "playerUuid");
-        return profileLookup.apply(playerUuid);
-    }
+  @Override
+  public @Nullable PlayerPetProfile profile(final @NotNull UUID playerUuid) {
+    Objects.requireNonNull(playerUuid, "playerUuid");
+    return profileLookup.apply(playerUuid);
+  }
 
-    @Override
-    public @NotNull @UnmodifiableView List<ActivePet> activePets(final @NotNull UUID playerUuid) {
-        Objects.requireNonNull(playerUuid, "playerUuid");
-        final PlayerPetProfile profile = profileLookup.apply(playerUuid);
-        return profile == null ? List.of() : profile.activePets();
-    }
+  @Override
+  public @NotNull @UnmodifiableView List<ActivePet> activePets(final @NotNull UUID playerUuid) {
+    Objects.requireNonNull(playerUuid, "playerUuid");
+    final PlayerPetProfile profile = profileLookup.apply(playerUuid);
+    return profile == null ? List.of() : profile.activePets();
+  }
 
-    @Override
-    public @Nullable PetSpecies species(final @NotNull String speciesId) {
-        Objects.requireNonNull(speciesId, "speciesId");
-        return catalogSupplier.get().find(speciesId);
-    }
+  @Override
+  public @Nullable PetSpecies species(final @NotNull String speciesId) {
+    Objects.requireNonNull(speciesId, "speciesId");
+    return catalogSupplier.get().find(speciesId);
+  }
 
-    @Override
-    public @NotNull @UnmodifiableView Collection<PetSpecies> allSpecies() {
-        return catalogSupplier.get().allSpecies();
-    }
+  @Override
+  public @NotNull @UnmodifiableView Collection<PetSpecies> allSpecies() {
+    return catalogSupplier.get().allSpecies();
+  }
 
-    @Override
-    public @Nullable PetRarity rarity(final @NotNull String rarityId) {
-        Objects.requireNonNull(rarityId, "rarityId");
-        return raritiesSupplier.get().find(rarityId);
-    }
+  @Override
+  public @Nullable PetRarity rarity(final @NotNull String rarityId) {
+    Objects.requireNonNull(rarityId, "rarityId");
+    return raritiesSupplier.get().find(rarityId);
+  }
 
-    @Override
-    public @NotNull @UnmodifiableView Set<String> activeModules() {
-        return activeModulesSupplier.get();
-    }
+  @Override
+  public @NotNull @UnmodifiableView Set<String> activeModules() {
+    return activeModulesSupplier.get();
+  }
 
-    @Override
-    public boolean isModuleEnabled(final @NotNull String moduleId) {
-        Objects.requireNonNull(moduleId, "moduleId");
-        return activeModulesSupplier.get().contains(moduleId);
-    }
+  @Override
+  public boolean isModuleEnabled(final @NotNull String moduleId) {
+    Objects.requireNonNull(moduleId, "moduleId");
+    return activeModulesSupplier.get().contains(moduleId);
+  }
 
-    @Override
-    public @NotNull CompletableFuture<ItemStack> packagePetToEgg(final @NotNull UUID petUuid) {
-        Objects.requireNonNull(petUuid, "petUuid");
-        return eggPackager.apply(petUuid);
-    }
+  @Override
+  public @NotNull CompletableFuture<ItemStack> packagePetToEgg(final @NotNull UUID petUuid) {
+    Objects.requireNonNull(petUuid, "petUuid");
+    return eggPackager.apply(petUuid);
+  }
 
-    @Override
-    public @Nullable SerializedPetData readPetEgg(final @NotNull ItemStack item) {
-        Objects.requireNonNull(item, "item");
-        return eggReader.apply(item, activeModulesSupplier.get());
-    }
+  @Override
+  public @Nullable SerializedPetData readPetEgg(final @NotNull ItemStack item) {
+    Objects.requireNonNull(item, "item");
+    return eggReader.apply(item, activeModulesSupplier.get());
+  }
 
-    @Override
-    public double combinedMultiplier(final @NotNull UUID playerUuid, final @NotNull BoostType type) {
-        return providers.combinedMultiplier(playerUuid, type);
-    }
+  @Override
+  public double combinedMultiplier(final @NotNull UUID playerUuid, final @NotNull BoostType type) {
+    return providers.combinedMultiplier(playerUuid, type);
+  }
 
-    @Override
-    public @Nullable TriggerEngine triggerEngine() {
-        return triggerEngineSupplier.get();
-    }
+  @Override
+  public @Nullable TriggerEngine triggerEngine() {
+    return triggerEngineSupplier.get();
+  }
 
-    @Override
-    public void registerRenderer(final @NotNull String id, final @NotNull PetRendererFactory factory) {
-        providers.registerRenderer(id, factory);
-    }
+  @Override
+  public void registerRenderer(final @NotNull String id, final @NotNull PetRendererFactory factory) {
+    providers.registerRenderer(id, factory);
+  }
 
-    @Override
-    public void registerPetAnimator(final @NotNull String id, final @NotNull PetAnimationProvider provider) {
-        providers.registerPetAnimator(id, provider);
-    }
+  @Override
+  public void registerPetAnimator(final @NotNull String id, final @NotNull PetAnimationProvider provider) {
+    providers.registerPetAnimator(id, provider);
+  }
 
-    @Override
-    public void registerPlayerAnimator(final @NotNull String id, final @NotNull PlayerAnimationProvider provider) {
-        providers.registerPlayerAnimator(id, provider);
-    }
+  @Override
+  public void registerPlayerAnimator(final @NotNull String id, final @NotNull PlayerAnimationProvider provider) {
+    providers.registerPlayerAnimator(id, provider);
+  }
 
-    @Override
-    public void registerXpSource(final @NotNull String id, final @NotNull XpSourceAdapter adapter) {
-        providers.registerXpSource(id, adapter);
-    }
+  @Override
+  public void registerXpSource(final @NotNull String id, final @NotNull XpSourceAdapter adapter) {
+    providers.registerXpSource(id, adapter);
+  }
 
-    @Override
-    public void registerCurrency(final @NotNull String id, final @NotNull CurrencyProvider provider) {
-        providers.registerCurrency(id, provider);
-    }
+  @Override
+  public void registerCurrency(final @NotNull String id, final @NotNull CurrencyProvider provider) {
+    providers.registerCurrency(id, provider);
+  }
 
-    @Override
-    public void registerProtection(final @NotNull String id, final @NotNull ProtectionProvider provider) {
-        providers.registerProtection(id, provider);
-    }
+  @Override
+  public void registerProtection(final @NotNull String id, final @NotNull ProtectionProvider provider) {
+    providers.registerProtection(id, provider);
+  }
 
-    @Override
-    public void registerBoostProvider(final @NotNull String id, final @NotNull BoostProvider provider) {
-        providers.registerBoostProvider(id, provider);
-    }
+  @Override
+  public void registerBoostProvider(final @NotNull String id, final @NotNull BoostProvider provider) {
+    providers.registerBoostProvider(id, provider);
+  }
 
-    @Override
-    public void registerPlaceholderProvider(final @NotNull String id, final @NotNull PetPlaceholderProvider provider) {
-        providers.registerPlaceholderProvider(id, provider);
-    }
+  @Override
+  public void registerPlaceholderProvider(final @NotNull String id, final @NotNull PetPlaceholderProvider provider) {
+    providers.registerPlaceholderProvider(id, provider);
+  }
 
-    @Override
-    public void registerCustomItemResolver(final @NotNull String id, final @NotNull CustomItemResolver resolver) {
-        providers.registerCustomItemResolver(id, resolver);
-    }
+  @Override
+  public void registerCustomItemResolver(final @NotNull String id, final @NotNull CustomItemResolver resolver) {
+    providers.registerCustomItemResolver(id, resolver);
+  }
 }

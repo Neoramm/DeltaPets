@@ -16,15 +16,7 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
-import java.util.List;
-import java.util.Locale;
-import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
+import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -32,552 +24,564 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public final class LangManager {
 
-    private static final Map<String, String> MODULE_SECTION_OWNERS = createModuleSectionOwners();
-    private static final boolean FAST_MINIMESSAGE_PRESENT = detectFastMiniMessage();
+  private static final Map<String, String> MODULE_SECTION_OWNERS = createModuleSectionOwners();
+  private static final boolean FAST_MINIMESSAGE_PRESENT = detectFastMiniMessage();
 
-    private final TemplateCompiler compiler;
-    private volatile String defaultLocale;
-    private volatile LocaleState state = LocaleState.EMPTY;
+  private final TemplateCompiler compiler;
+  private volatile String defaultLocale;
+  private volatile LocaleState state = LocaleState.EMPTY;
 
-    /**
-     * Creates a language manager defaulting to {@code en_US} using the fastest available MiniMessage compiler.
-     */
-    public LangManager() {
-        this(CoreConfig.DEFAULT_LANGUAGE);
+  /**
+   * Creates a language manager defaulting to {@code en_US} using the fastest available MiniMessage compiler.
+   */
+  public LangManager() {
+    this(CoreConfig.DEFAULT_LANGUAGE);
+  }
+
+  /**
+   * Creates a language manager with the specified fallback locale using the fastest available compiler.
+   */
+  public LangManager(final @NotNull String defaultLocale) {
+    this(defaultLocale, createCompiler());
+  }
+
+  private LangManager(final @NotNull String defaultLocale, final TemplateCompiler compiler) {
+    Objects.requireNonNull(defaultLocale, "defaultLocale");
+    if (defaultLocale.isBlank()) throw new IllegalArgumentException("defaultLocale must not be blank");
+    this.defaultLocale = defaultLocale;
+    this.compiler = compiler;
+  }
+
+  /**
+   * Updates the default fallback locale code used when a requested locale lacks a translation key.
+   */
+  public void defaultLocale(final @NotNull String defaultLocale) {
+    Objects.requireNonNull(defaultLocale, "defaultLocale");
+    if (defaultLocale.isBlank()) throw new IllegalArgumentException("defaultLocale must not be blank");
+    this.defaultLocale = defaultLocale;
+  }
+
+  /**
+   * Returns the configured fallback locale identifier.
+   */
+  public @NotNull String defaultLocale() {
+    return defaultLocale;
+  }
+
+  /**
+   * Indicates whether precompilation is backed by the {@code fastminimessage} compiler at runtime.
+   */
+  public boolean isFastMiniMessageActive() {
+    return compiler.isFastMiniMessage();
+  }
+
+  /**
+   * Loads and precompiles all {@code *.yml} locale files in {@code langDirectory} for enabled modules.
+   */
+  public synchronized @NotNull @Unmodifiable Set<String> loadDirectory(
+    final @NotNull Path langDirectory,
+    final @NotNull ModulesConfig modules
+  ) {
+    Objects.requireNonNull(langDirectory, "langDirectory");
+    Objects.requireNonNull(modules, "modules");
+    if (!Files.exists(langDirectory)) {
+      clear();
+      return Set.of();
+    }
+    if (!Files.isDirectory(langDirectory)) {
+      throw new IllegalArgumentException("langDirectory must be a directory: " + langDirectory);
     }
 
-    /**
-     * Creates a language manager with the specified fallback locale using the fastest available compiler.
-     */
-    public LangManager(final @NotNull String defaultLocale) {
-        this(defaultLocale, createCompiler());
+    final List<Path> files = YamlStreamReader.collectYamlFiles(langDirectory, "language");
+    if (files.isEmpty()) {
+      this.state = LocaleState.EMPTY;
+      return Set.of();
     }
+    final Map<String, LocaleBundle> nextLocales = new LinkedHashMap<>(files.size() * 2);
+    final Map<String, String> nextAliases = new LinkedHashMap<>(files.size() * 2);
+    final Set<String> skippedAll = new LinkedHashSet<>();
 
-    private LangManager(final @NotNull String defaultLocale, final TemplateCompiler compiler) {
-        Objects.requireNonNull(defaultLocale, "defaultLocale");
-        if (defaultLocale.isBlank()) throw new IllegalArgumentException("defaultLocale must not be blank");
-        this.defaultLocale = defaultLocale;
-        this.compiler = compiler;
+    for (int i = 0; i < files.size(); i++) {
+      final Path file = files.get(i);
+      final String fileName = file.getFileName().toString();
+      final String locale = YamlStreamReader.stripYamlExtension(fileName);
+      try (final Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
+        final LocaleBundle bundle = parseBundle(fileName, reader, modules, skippedAll);
+        nextLocales.put(locale, bundle);
+        nextAliases.put(normalizeLocale(locale), locale);
+      } catch (final IOException e) {
+        throw new UncheckedIOException("Failed to read language file " + file, e);
+      }
     }
+    this.state = new LocaleState(Map.copyOf(nextLocales), Map.copyOf(nextAliases));
+    return Collections.unmodifiableSet(skippedAll);
+  }
 
-    /**
-     * Updates the default fallback locale code used when a requested locale lacks a translation key.
-     */
-    public void defaultLocale(final @NotNull String defaultLocale) {
-        Objects.requireNonNull(defaultLocale, "defaultLocale");
-        if (defaultLocale.isBlank()) throw new IllegalArgumentException("defaultLocale must not be blank");
-        this.defaultLocale = defaultLocale;
+  /**
+   * Parses and registers a single locale bundle from YAML text, skipping disabled module sections.
+   */
+  public @NotNull @Unmodifiable Set<String> loadLocale(
+    final @NotNull String locale,
+    final @NotNull String yaml,
+    final @NotNull ModulesConfig modules
+  ) {
+    Objects.requireNonNull(yaml, "yaml");
+    return loadLocale(locale, new StringReader(yaml), modules);
+  }
+
+  /**
+   * Parses and registers a single locale bundle from a reader, skipping disabled module sections.
+   */
+  public @NotNull @Unmodifiable Set<String> loadLocale(
+    final @NotNull String locale,
+    final @NotNull Reader reader,
+    final @NotNull ModulesConfig modules
+  ) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(reader, "reader");
+    Objects.requireNonNull(modules, "modules");
+    if (locale.isBlank()) throw new IllegalArgumentException("locale must not be blank");
+
+    final Set<String> skipped = new LinkedHashSet<>();
+    final LocaleBundle bundle = parseBundle(locale + ".yml", reader, modules, skipped);
+    synchronized (this) {
+      final LocaleState current = this.state;
+      final Map<String, LocaleBundle> nextLocales = new LinkedHashMap<>(current.locales());
+      nextLocales.put(locale, bundle);
+      final Map<String, String> nextAliases = new LinkedHashMap<>(current.aliases());
+      nextAliases.put(normalizeLocale(locale), locale);
+      this.state = new LocaleState(Map.copyOf(nextLocales), Map.copyOf(nextAliases));
     }
+    return Collections.unmodifiableSet(skipped);
+  }
 
-    /**
-     * Returns the configured fallback locale identifier.
-     */
-    public @NotNull String defaultLocale() {
-        return defaultLocale;
+  /**
+   * Clears all loaded and precompiled locale templates from memory.
+   */
+  public synchronized void clear() {
+    state = LocaleState.EMPTY;
+  }
+
+  /**
+   * Checks whether a message key was loaded for the given locale or the fallback locale.
+   */
+  public boolean hasKey(final @NotNull String locale, final @NotNull String key) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    return findEntry(locale, key) != null;
+  }
+
+  /**
+   * Returns the raw unrendered template string for {@code key}, or {@code null} if not loaded.
+   */
+  public @Nullable String raw(final @NotNull String locale, final @NotNull String key) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    final CompiledTemplate entry = findEntry(locale, key);
+    return entry == null ? null : entry.raw();
+  }
+
+  /**
+   * Renders a precompiled static or parameterless message component for the requested locale.
+   */
+  public @NotNull Component component(final @NotNull String locale, final @NotNull String key) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    final CompiledTemplate entry = findEntry(locale, key);
+    return entry == null ? Component.text(key) : entry.render();
+  }
+
+  /**
+   * Renders a precompiled message component substituting one placeholder key-value pair.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @NotNull String placeholderKey,
+    final @NotNull String placeholderValue
+  ) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    Objects.requireNonNull(placeholderKey, "placeholderKey");
+    Objects.requireNonNull(placeholderValue, "placeholderValue");
+    final CompiledTemplate entry = findEntry(locale, key);
+    return entry == null ? Component.text(key) : entry.render(placeholderKey, placeholderValue);
+  }
+
+  /**
+   * Renders a precompiled message component substituting two placeholder key-value pairs.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @NotNull String k1,
+    final @NotNull String v1,
+    final @NotNull String k2,
+    final @NotNull String v2
+  ) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    Objects.requireNonNull(k1, "k1");
+    Objects.requireNonNull(v1, "v1");
+    Objects.requireNonNull(k2, "k2");
+    Objects.requireNonNull(v2, "v2");
+    final CompiledTemplate entry = findEntry(locale, key);
+    return entry == null ? Component.text(key) : entry.render(k1, v1, k2, v2);
+  }
+
+  /**
+   * Renders a precompiled message component substituting all supplied placeholder values.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @NotNull Map<String, String> placeholders
+  ) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    Objects.requireNonNull(placeholders, "placeholders");
+    final CompiledTemplate entry = findEntry(locale, key);
+    return entry == null ? Component.text(key) : entry.render(placeholders);
+  }
+
+  /**
+   * Renders a precompiled multi-line component list for {@code key}, returning an empty list if absent.
+   */
+  public @NotNull @Unmodifiable List<Component> componentList(
+    final @NotNull String locale,
+    final @NotNull String key
+  ) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    final List<CompiledTemplate> entries = findListEntry(locale, key);
+    if (entries == null || entries.isEmpty()) return List.of();
+    final List<Component> rendered = new ArrayList<>(entries.size());
+    for (int i = 0; i < entries.size(); i++) rendered.add(entries.get(i).render());
+    return Collections.unmodifiableList(rendered);
+  }
+
+  /**
+   * Renders a precompiled multi-line component list with placeholder substitution.
+   */
+  public @NotNull @Unmodifiable List<Component> componentList(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @NotNull Map<String, String> placeholders
+  ) {
+    Objects.requireNonNull(locale, "locale");
+    Objects.requireNonNull(key, "key");
+    Objects.requireNonNull(placeholders, "placeholders");
+    final List<CompiledTemplate> entries = findListEntry(locale, key);
+    if (entries == null || entries.isEmpty()) return List.of();
+    return compiler.renderList(entries, placeholders);
+  }
+
+  /**
+   * Returns an unmodifiable set of all currently loaded locale identifiers.
+   */
+  public @NotNull @Unmodifiable Set<String> loadedLocales() {
+    return state.locales().keySet();
+  }
+
+  /**
+   * Returns an unmodifiable set of message keys loaded for {@code locale}.
+   */
+  public @NotNull @Unmodifiable Set<String> keys(final @NotNull String locale) {
+    Objects.requireNonNull(locale, "locale");
+    final LocaleBundle bundle = resolveBundle(locale);
+    if (bundle == null) return Set.of();
+    final Set<String> allKeys = new LinkedHashSet<>(bundle.scalars().keySet());
+    allKeys.addAll(bundle.lists().keySet());
+    return Collections.unmodifiableSet(allKeys);
+  }
+
+  @Nullable CompiledTemplate findEntry(final String locale, final String key) {
+    final LocaleBundle primary = resolveBundle(locale);
+    if (primary != null) {
+      final CompiledTemplate entry = primary.scalars().get(key);
+      if (entry != null) return entry;
     }
+    final LocaleBundle fallback = resolveBundle(defaultLocale);
+    if (fallback == null || fallback == primary) return null;
+    return fallback.scalars().get(key);
+  }
 
-    /**
-     * Indicates whether precompilation is backed by the {@code fastminimessage} compiler at runtime.
-     */
-    public boolean isFastMiniMessageActive() {
-        return compiler.isFastMiniMessage();
+  private @Nullable List<CompiledTemplate> findListEntry(final String locale, final String key) {
+    final LocaleBundle primary = resolveBundle(locale);
+    if (primary != null) {
+      final List<CompiledTemplate> entries = primary.lists().get(key);
+      if (entries != null) return entries;
     }
+    final LocaleBundle fallback = resolveBundle(defaultLocale);
+    if (fallback == null || fallback == primary) return null;
+    return fallback.lists().get(key);
+  }
 
-    /**
-     * Loads and precompiles all {@code *.yml} locale files in {@code langDirectory} for enabled modules.
-     */
-    public synchronized @NotNull @Unmodifiable Set<String> loadDirectory(
-            final @NotNull Path langDirectory,
-            final @NotNull ModulesConfig modules
+  private @Nullable LocaleBundle resolveBundle(final String locale) {
+    final LocaleState current = this.state;
+    final LocaleBundle exact = current.locales().get(locale);
+    if (exact != null) return exact;
+    final String canonical = current.aliases().get(normalizeLocale(locale));
+    return canonical == null ? null : current.locales().get(canonical);
+  }
+
+  private LocaleBundle parseBundle(
+    final String sourceName,
+    final Reader reader,
+    final ModulesConfig modules,
+    final Set<String> skippedCollector
+  ) {
+    final YamlMap root = YamlStreamReader.parseSelectiveMap(
+      sourceName,
+      reader,
+      (final String ignored, final String topKey) -> shouldLoadSection(topKey, modules),
+      null,
+      skippedCollector
+    );
+    if (root.isEmpty()) return LocaleBundle.EMPTY;
+    final Map<String, CompiledTemplate> scalars = new LinkedHashMap<>();
+    final Map<String, List<CompiledTemplate>> lists = new LinkedHashMap<>();
+    flattenAndCompile("", root, scalars, lists);
+    return new LocaleBundle(
+      scalars.isEmpty() ? Map.of() : Collections.unmodifiableMap(scalars),
+      lists.isEmpty() ? Map.of() : Collections.unmodifiableMap(lists)
+    );
+  }
+
+  private void flattenAndCompile(
+    final String prefix,
+    final YamlMap map,
+    final Map<String, CompiledTemplate> scalars,
+    final Map<String, List<CompiledTemplate>> lists
+  ) {
+    for (final Map.Entry<String, Object> entry : map.rawMap().entrySet()) {
+      final String key = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
+      final Object value = entry.getValue();
+      if (value == null) continue;
+      if (value instanceof final YamlMap nested) flattenAndCompile(key, nested, scalars, lists);
+      else if (value instanceof final List<?> list) {
+        final List<CompiledTemplate> compiledList = new ArrayList<>(list.size());
+        for (int i = 0; i < list.size(); i++) {
+          final Object element = list.get(i);
+          if (element != null) compiledList.add(compiler.compile(String.valueOf(element)));
+        }
+        lists.put(key, List.copyOf(compiledList));
+      } else scalars.put(key, compiler.compile(String.valueOf(value)));
+    }
+  }
+
+  private static boolean shouldLoadSection(final String topKey, final ModulesConfig modules) {
+    final String ownerModule = MODULE_SECTION_OWNERS.get(topKey.toLowerCase(Locale.ROOT));
+    return ownerModule == null || modules.isModuleEnabled(ownerModule);
+  }
+
+  private static String normalizeLocale(final String locale) {
+    return locale.trim().toLowerCase(Locale.ROOT).replace('-', '_');
+  }
+
+  private static Map<String, String> createModuleSectionOwners() {
+    final Map<String, String> owners = new ConcurrentHashMap<>(32);
+    owners.put("cosmetics", ModulesConfig.FEATURE_COSMETICS_ACTIONS);
+    owners.put(ModulesConfig.FEATURE_COSMETICS_ACTIONS, ModulesConfig.FEATURE_COSMETICS_ACTIONS);
+    owners.put("care", ModulesConfig.FEATURE_CARE_MISSIONS);
+    owners.put(ModulesConfig.FEATURE_CARE_MISSIONS, ModulesConfig.FEATURE_CARE_MISSIONS);
+    owners.put("backpack", ModulesConfig.FEATURE_BACKPACK_PICKUP);
+    owners.put(ModulesConfig.FEATURE_BACKPACK_PICKUP, ModulesConfig.FEATURE_BACKPACK_PICKUP);
+    owners.put("rpg-progression", ModulesConfig.FEATURE_RPG_PROGRESSION);
+    owners.put("levelling", ModulesConfig.FEATURE_RPG_PROGRESSION);
+    owners.put(ModulesConfig.FEATURE_RPG_PROGRESSION, ModulesConfig.FEATURE_RPG_PROGRESSION);
+    owners.put("rpg-combat", ModulesConfig.FEATURE_RPG_COMBAT);
+    owners.put("combat", ModulesConfig.FEATURE_RPG_COMBAT);
+    owners.put(ModulesConfig.FEATURE_RPG_COMBAT, ModulesConfig.FEATURE_RPG_COMBAT);
+    owners.put("duels", ModulesConfig.FEATURE_DUELS);
+    owners.put(ModulesConfig.FEATURE_DUELS, ModulesConfig.FEATURE_DUELS);
+    owners.put("economy", ModulesConfig.FEATURE_ECONOMY_SHOP);
+    owners.put("shop", ModulesConfig.FEATURE_ECONOMY_SHOP);
+    owners.put(ModulesConfig.FEATURE_ECONOMY_SHOP, ModulesConfig.FEATURE_ECONOMY_SHOP);
+    owners.put("gacha", ModulesConfig.FEATURE_GACHA_BREEDING);
+    owners.put("breeding", ModulesConfig.FEATURE_GACHA_BREEDING);
+    owners.put(ModulesConfig.FEATURE_GACHA_BREEDING, ModulesConfig.FEATURE_GACHA_BREEDING);
+    owners.put("simulator", ModulesConfig.FEATURE_SIMULATOR_PRISON);
+    owners.put("prison", ModulesConfig.FEATURE_SIMULATOR_PRISON);
+    owners.put(ModulesConfig.FEATURE_SIMULATOR_PRISON, ModulesConfig.FEATURE_SIMULATOR_PRISON);
+    owners.put("skyblock", ModulesConfig.FEATURE_SKYBLOCK_SUITE);
+    owners.put("autopet", ModulesConfig.FEATURE_SKYBLOCK_SUITE);
+    owners.put(ModulesConfig.FEATURE_SKYBLOCK_SUITE, ModulesConfig.FEATURE_SKYBLOCK_SUITE);
+    owners.put("editors", ModulesConfig.FEATURE_EDITORS);
+    owners.put(ModulesConfig.FEATURE_EDITORS, ModulesConfig.FEATURE_EDITORS);
+    return Map.copyOf(owners);
+  }
+
+  private static boolean detectFastMiniMessage() {
+    try {
+      Class.forName(
+        "io.github.neoramm.fastminimessage.v2.MiniMessageCompiler",
+        false,
+        LangManager.class.getClassLoader()
+      );
+      return true;
+    } catch (final ClassNotFoundException ignored) {
+      return false;
+    }
+  }
+
+  private static TemplateCompiler createCompiler() {
+    return FAST_MINIMESSAGE_PRESENT ? new FastMiniMessageCompiler() : new AdventureFallbackCompiler();
+  }
+
+  interface TemplateCompiler {
+    boolean isFastMiniMessage();
+
+    @NotNull CompiledTemplate compile(final @NotNull String template);
+
+    default @NotNull @Unmodifiable List<Component> renderList(
+      final @NotNull List<CompiledTemplate> entries,
+      final @NotNull Map<String, String> placeholders
     ) {
-        Objects.requireNonNull(langDirectory, "langDirectory");
-        Objects.requireNonNull(modules, "modules");
-        if (!Files.exists(langDirectory)) {
-            clear();
-            return Set.of();
-        }
-        if (!Files.isDirectory(langDirectory)) {
-            throw new IllegalArgumentException("langDirectory must be a directory: " + langDirectory);
-        }
+      final List<Component> rendered = new ArrayList<>(entries.size());
+      if (placeholders.isEmpty()) {
+        for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render());
+      } else {
+        for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render(placeholders));
+      }
+      return Collections.unmodifiableList(rendered);
+    }
+  }
 
-        final List<Path> files = YamlStreamReader.collectYamlFiles(langDirectory, "language");
-        final Map<String, LocaleBundle> nextLocales = new LinkedHashMap<>(files.size() * 2);
-        final Map<String, String> nextAliases = new LinkedHashMap<>(files.size() * 2);
-        final Set<String> skippedAll = new LinkedHashSet<>();
+  interface CompiledTemplate {
+    @NotNull String raw();
 
-        for (int i = 0; i < files.size(); i++) {
-            final Path file = files.get(i);
-            final String fileName = file.getFileName().toString();
-            final String locale = YamlStreamReader.stripYamlExtension(fileName);
-            try (final Reader reader = Files.newBufferedReader(file, StandardCharsets.UTF_8)) {
-                final LocaleBundle bundle = parseBundle(fileName, reader, modules, skippedAll);
-                nextLocales.put(locale, bundle);
-                nextAliases.put(normalizeLocale(locale), locale);
-            } catch (final IOException e) {
-                throw new UncheckedIOException("Failed to read language file " + file, e);
-            }
-        }
-        this.state = new LocaleState(Map.copyOf(nextLocales), Map.copyOf(nextAliases));
-        return Collections.unmodifiableSet(skippedAll);
+    @NotNull Component render();
+
+    @NotNull Component render(final @NotNull String k1, final @NotNull String v1);
+
+    @NotNull Component render(
+      final @NotNull String k1,
+      final @NotNull String v1,
+      final @NotNull String k2,
+      final @NotNull String v2
+    );
+
+    @NotNull Component render(final @NotNull Map<String, String> placeholders);
+  }
+
+  static final class StaticTemplate implements CompiledTemplate {
+
+    private final String raw;
+    private final Component component;
+
+    StaticTemplate(final String raw, final Component component) {
+      this.raw = raw;
+      this.component = component;
     }
 
-    /**
-     * Parses and registers a single locale bundle from YAML text, skipping disabled module sections.
-     */
-    public @NotNull @Unmodifiable Set<String> loadLocale(
-            final @NotNull String locale,
-            final @NotNull String yaml,
-            final @NotNull ModulesConfig modules
+    @Override
+    public @NotNull String raw() {
+      return raw;
+    }
+
+    @Override
+    public @NotNull Component render() {
+      return component;
+    }
+
+    @Override
+    public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
+      return component;
+    }
+
+    @Override
+    public @NotNull Component render(
+      final @NotNull String k1,
+      final @NotNull String v1,
+      final @NotNull String k2,
+      final @NotNull String v2
     ) {
-        Objects.requireNonNull(yaml, "yaml");
-        return loadLocale(locale, new StringReader(yaml), modules);
+      return component;
     }
 
-    /**
-     * Parses and registers a single locale bundle from a reader, skipping disabled module sections.
-     */
-    public @NotNull @Unmodifiable Set<String> loadLocale(
-            final @NotNull String locale,
-            final @NotNull Reader reader,
-            final @NotNull ModulesConfig modules
+    @Override
+    public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
+      return component;
+    }
+  }
+
+  private static final class AdventureFallbackCompiler implements TemplateCompiler {
+
+    private final MiniMessage miniMessage = MiniMessage.miniMessage();
+
+    @Override
+    public boolean isFastMiniMessage() {
+      return false;
+    }
+
+    @Override
+    public @NotNull CompiledTemplate compile(final @NotNull String template) {
+      if (template.indexOf('<') < 0) return new StaticTemplate(template, Component.text(template));
+      return new AdventureDynamicTemplate(template, miniMessage);
+    }
+  }
+
+  private static final class AdventureDynamicTemplate implements CompiledTemplate {
+
+    private final String raw;
+    private final MiniMessage miniMessage;
+    private final Component noArgs;
+
+    private AdventureDynamicTemplate(final String raw, final MiniMessage miniMessage) {
+      this.raw = raw;
+      this.miniMessage = miniMessage;
+      this.noArgs = miniMessage.deserialize(raw);
+    }
+
+    @Override
+    public @NotNull String raw() {
+      return raw;
+    }
+
+    @Override
+    public @NotNull Component render() {
+      return noArgs;
+    }
+
+    @Override
+    public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
+      return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1));
+    }
+
+    @Override
+    public @NotNull Component render(
+      final @NotNull String k1,
+      final @NotNull String v1,
+      final @NotNull String k2,
+      final @NotNull String v2
     ) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(reader, "reader");
-        Objects.requireNonNull(modules, "modules");
-        if (locale.isBlank()) throw new IllegalArgumentException("locale must not be blank");
-
-        final Set<String> skipped = new LinkedHashSet<>();
-        final LocaleBundle bundle = parseBundle(locale + ".yml", reader, modules, skipped);
-        synchronized (this) {
-            final LocaleState current = this.state;
-            final Map<String, LocaleBundle> nextLocales = new LinkedHashMap<>(current.locales());
-            nextLocales.put(locale, bundle);
-            final Map<String, String> nextAliases = new LinkedHashMap<>(current.aliases());
-            nextAliases.put(normalizeLocale(locale), locale);
-            this.state = new LocaleState(Map.copyOf(nextLocales), Map.copyOf(nextAliases));
-        }
-        return Collections.unmodifiableSet(skipped);
+      return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1), Placeholder.unparsed(k2, v2));
     }
 
-    /**
-     * Clears all loaded and precompiled locale templates from memory.
-     */
-    public synchronized void clear() {
-        state = LocaleState.EMPTY;
+    @Override
+    public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
+      if (placeholders.isEmpty()) return noArgs;
+      final TagResolver[] resolvers = new TagResolver[placeholders.size()];
+      int index = 0;
+      for (final Map.Entry<String, String> entry : placeholders.entrySet()) {
+        resolvers[index++] = Placeholder.unparsed(entry.getKey(), entry.getValue());
+      }
+      return miniMessage.deserialize(raw, resolvers);
     }
+  }
 
-    /**
-     * Checks whether a message key was loaded for the given locale or the fallback locale.
-     */
-    public boolean hasKey(final @NotNull String locale, final @NotNull String key) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        return findEntry(locale, key) != null;
-    }
+  private record LocaleBundle(
+    Map<String, CompiledTemplate> scalars,
+    Map<String, List<CompiledTemplate>> lists
+  ) {
+    private static final LocaleBundle EMPTY = new LocaleBundle(Map.of(), Map.of());
+  }
 
-    /**
-     * Returns the raw unrendered template string for {@code key}, or {@code null} if not loaded.
-     */
-    public @Nullable String raw(final @NotNull String locale, final @NotNull String key) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        final CompiledTemplate entry = findEntry(locale, key);
-        return entry == null ? null : entry.raw();
-    }
-
-    /**
-     * Renders a precompiled static or parameterless message component for the requested locale.
-     */
-    public @NotNull Component component(final @NotNull String locale, final @NotNull String key) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        final CompiledTemplate entry = findEntry(locale, key);
-        return entry == null ? Component.text(key) : entry.render();
-    }
-
-    /**
-     * Renders a precompiled message component substituting one placeholder key-value pair.
-     */
-    public @NotNull Component component(
-            final @NotNull String locale,
-            final @NotNull String key,
-            final @NotNull String placeholderKey,
-            final @NotNull String placeholderValue
-    ) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(placeholderKey, "placeholderKey");
-        Objects.requireNonNull(placeholderValue, "placeholderValue");
-        final CompiledTemplate entry = findEntry(locale, key);
-        return entry == null ? Component.text(key) : entry.render(placeholderKey, placeholderValue);
-    }
-
-    /**
-     * Renders a precompiled message component substituting two placeholder key-value pairs.
-     */
-    public @NotNull Component component(
-            final @NotNull String locale,
-            final @NotNull String key,
-            final @NotNull String k1,
-            final @NotNull String v1,
-            final @NotNull String k2,
-            final @NotNull String v2
-    ) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(k1, "k1");
-        Objects.requireNonNull(v1, "v1");
-        Objects.requireNonNull(k2, "k2");
-        Objects.requireNonNull(v2, "v2");
-        final CompiledTemplate entry = findEntry(locale, key);
-        return entry == null ? Component.text(key) : entry.render(k1, v1, k2, v2);
-    }
-
-    /**
-     * Renders a precompiled message component substituting all supplied placeholder values.
-     */
-    public @NotNull Component component(
-            final @NotNull String locale,
-            final @NotNull String key,
-            final @NotNull Map<String, String> placeholders
-    ) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(placeholders, "placeholders");
-        final CompiledTemplate entry = findEntry(locale, key);
-        return entry == null ? Component.text(key) : entry.render(placeholders);
-    }
-
-    /**
-     * Renders a precompiled multi-line component list for {@code key}, returning an empty list if absent.
-     */
-    public @NotNull @Unmodifiable List<Component> componentList(
-            final @NotNull String locale,
-            final @NotNull String key
-    ) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        final List<CompiledTemplate> entries = findListEntry(locale, key);
-        if (entries == null || entries.isEmpty()) return List.of();
-        final List<Component> rendered = new ArrayList<>(entries.size());
-        for (int i = 0; i < entries.size(); i++) rendered.add(entries.get(i).render());
-        return List.copyOf(rendered);
-    }
-
-    /**
-     * Renders a precompiled multi-line component list with placeholder substitution.
-     */
-    public @NotNull @Unmodifiable List<Component> componentList(
-            final @NotNull String locale,
-            final @NotNull String key,
-            final @NotNull Map<String, String> placeholders
-    ) {
-        Objects.requireNonNull(locale, "locale");
-        Objects.requireNonNull(key, "key");
-        Objects.requireNonNull(placeholders, "placeholders");
-        final List<CompiledTemplate> entries = findListEntry(locale, key);
-        if (entries == null || entries.isEmpty()) return List.of();
-        final List<Component> rendered = new ArrayList<>(entries.size());
-        for (int i = 0; i < entries.size(); i++) rendered.add(entries.get(i).render(placeholders));
-        return List.copyOf(rendered);
-    }
-
-    /**
-     * Returns an unmodifiable set of all currently loaded locale identifiers.
-     */
-    public @NotNull @Unmodifiable Set<String> loadedLocales() {
-        return state.locales().keySet();
-    }
-
-    /**
-     * Returns an unmodifiable set of message keys loaded for {@code locale}.
-     */
-    public @NotNull @Unmodifiable Set<String> keys(final @NotNull String locale) {
-        Objects.requireNonNull(locale, "locale");
-        final LocaleBundle bundle = resolveBundle(locale);
-        if (bundle == null) return Set.of();
-        final Set<String> allKeys = new LinkedHashSet<>(bundle.scalars().keySet());
-        allKeys.addAll(bundle.lists().keySet());
-        return Collections.unmodifiableSet(allKeys);
-    }
-
-    private @Nullable CompiledTemplate findEntry(final String locale, final String key) {
-        final LocaleBundle primary = resolveBundle(locale);
-        if (primary != null) {
-            final CompiledTemplate entry = primary.scalars().get(key);
-            if (entry != null) return entry;
-        }
-        final LocaleBundle fallback = resolveBundle(defaultLocale);
-        if (fallback == null || fallback == primary) return null;
-        return fallback.scalars().get(key);
-    }
-
-    private @Nullable List<CompiledTemplate> findListEntry(final String locale, final String key) {
-        final LocaleBundle primary = resolveBundle(locale);
-        if (primary != null) {
-            final List<CompiledTemplate> entries = primary.lists().get(key);
-            if (entries != null) return entries;
-        }
-        final LocaleBundle fallback = resolveBundle(defaultLocale);
-        if (fallback == null || fallback == primary) return null;
-        return fallback.lists().get(key);
-    }
-
-    private @Nullable LocaleBundle resolveBundle(final String locale) {
-        final LocaleState current = this.state;
-        final LocaleBundle exact = current.locales().get(locale);
-        if (exact != null) return exact;
-        final String canonical = current.aliases().get(normalizeLocale(locale));
-        return canonical == null ? null : current.locales().get(canonical);
-    }
-
-    private LocaleBundle parseBundle(
-            final String sourceName,
-            final Reader reader,
-            final ModulesConfig modules,
-            final Set<String> skippedCollector
-    ) {
-        final YamlMap root = YamlStreamReader.parseSelectiveMap(
-                sourceName,
-                reader,
-                (final String ignored, final String topKey) -> shouldLoadSection(topKey, modules),
-                null,
-                skippedCollector
-        );
-        if (root.isEmpty()) return LocaleBundle.EMPTY;
-        final Map<String, CompiledTemplate> scalars = new LinkedHashMap<>();
-        final Map<String, List<CompiledTemplate>> lists = new LinkedHashMap<>();
-        flattenAndCompile("", root, scalars, lists);
-        return new LocaleBundle(
-                scalars.isEmpty() ? Map.of() : Collections.unmodifiableMap(scalars),
-                lists.isEmpty() ? Map.of() : Collections.unmodifiableMap(lists)
-        );
-    }
-
-    private void flattenAndCompile(
-            final String prefix,
-            final YamlMap map,
-            final Map<String, CompiledTemplate> scalars,
-            final Map<String, List<CompiledTemplate>> lists
-    ) {
-        for (final Map.Entry<String, Object> entry : map.rawMap().entrySet()) {
-            final String key = prefix.isEmpty() ? entry.getKey() : prefix + "." + entry.getKey();
-            final Object value = entry.getValue();
-            if (value == null) continue;
-            if (value instanceof final YamlMap nested) {
-                flattenAndCompile(key, nested, scalars, lists);
-            } else if (value instanceof final List<?> list) {
-                final List<CompiledTemplate> compiledList = new ArrayList<>(list.size());
-                for (int i = 0; i < list.size(); i++) {
-                    final Object element = list.get(i);
-                    if (element != null) compiledList.add(compiler.compile(String.valueOf(element)));
-                }
-                lists.put(key, List.copyOf(compiledList));
-            } else {
-                scalars.put(key, compiler.compile(String.valueOf(value)));
-            }
-        }
-    }
-
-    private static boolean shouldLoadSection(final String topKey, final ModulesConfig modules) {
-        final String ownerModule = MODULE_SECTION_OWNERS.get(topKey.toLowerCase(Locale.ROOT));
-        return ownerModule == null || modules.isModuleEnabled(ownerModule);
-    }
-
-    private static String normalizeLocale(final String locale) {
-        return locale.trim().toLowerCase(Locale.ROOT).replace('-', '_');
-    }
-
-    private static Map<String, String> createModuleSectionOwners() {
-        final Map<String, String> owners = new ConcurrentHashMap<>(32);
-        owners.put("cosmetics", ModulesConfig.FEATURE_COSMETICS_ACTIONS);
-        owners.put(ModulesConfig.FEATURE_COSMETICS_ACTIONS, ModulesConfig.FEATURE_COSMETICS_ACTIONS);
-        owners.put("care", ModulesConfig.FEATURE_CARE_MISSIONS);
-        owners.put(ModulesConfig.FEATURE_CARE_MISSIONS, ModulesConfig.FEATURE_CARE_MISSIONS);
-        owners.put("backpack", ModulesConfig.FEATURE_BACKPACK_PICKUP);
-        owners.put(ModulesConfig.FEATURE_BACKPACK_PICKUP, ModulesConfig.FEATURE_BACKPACK_PICKUP);
-        owners.put("rpg-progression", ModulesConfig.FEATURE_RPG_PROGRESSION);
-        owners.put("levelling", ModulesConfig.FEATURE_RPG_PROGRESSION);
-        owners.put(ModulesConfig.FEATURE_RPG_PROGRESSION, ModulesConfig.FEATURE_RPG_PROGRESSION);
-        owners.put("rpg-combat", ModulesConfig.FEATURE_RPG_COMBAT);
-        owners.put("combat", ModulesConfig.FEATURE_RPG_COMBAT);
-        owners.put(ModulesConfig.FEATURE_RPG_COMBAT, ModulesConfig.FEATURE_RPG_COMBAT);
-        owners.put("duels", ModulesConfig.FEATURE_DUELS);
-        owners.put(ModulesConfig.FEATURE_DUELS, ModulesConfig.FEATURE_DUELS);
-        owners.put("economy", ModulesConfig.FEATURE_ECONOMY_SHOP);
-        owners.put("shop", ModulesConfig.FEATURE_ECONOMY_SHOP);
-        owners.put(ModulesConfig.FEATURE_ECONOMY_SHOP, ModulesConfig.FEATURE_ECONOMY_SHOP);
-        owners.put("gacha", ModulesConfig.FEATURE_GACHA_BREEDING);
-        owners.put("breeding", ModulesConfig.FEATURE_GACHA_BREEDING);
-        owners.put(ModulesConfig.FEATURE_GACHA_BREEDING, ModulesConfig.FEATURE_GACHA_BREEDING);
-        owners.put("simulator", ModulesConfig.FEATURE_SIMULATOR_PRISON);
-        owners.put("prison", ModulesConfig.FEATURE_SIMULATOR_PRISON);
-        owners.put(ModulesConfig.FEATURE_SIMULATOR_PRISON, ModulesConfig.FEATURE_SIMULATOR_PRISON);
-        owners.put("skyblock", ModulesConfig.FEATURE_SKYBLOCK_SUITE);
-        owners.put("autopet", ModulesConfig.FEATURE_SKYBLOCK_SUITE);
-        owners.put(ModulesConfig.FEATURE_SKYBLOCK_SUITE, ModulesConfig.FEATURE_SKYBLOCK_SUITE);
-        owners.put("editors", ModulesConfig.FEATURE_EDITORS);
-        owners.put(ModulesConfig.FEATURE_EDITORS, ModulesConfig.FEATURE_EDITORS);
-        return Map.copyOf(owners);
-    }
-
-    private static boolean detectFastMiniMessage() {
-        try {
-            Class.forName(
-                    "io.github.neoramm.fastminimessage.v2.MiniMessageCompiler",
-                    false,
-                    LangManager.class.getClassLoader()
-            );
-            return true;
-        } catch (final ClassNotFoundException ignored) {
-            return false;
-        }
-    }
-
-    private static TemplateCompiler createCompiler() {
-        return FAST_MINIMESSAGE_PRESENT ? new FastMiniMessageCompiler() : new AdventureFallbackCompiler();
-    }
-
-    interface TemplateCompiler {
-        boolean isFastMiniMessage();
-
-        @NotNull CompiledTemplate compile(final @NotNull String template);
-    }
-
-    interface CompiledTemplate {
-        @NotNull String raw();
-
-        @NotNull Component render();
-
-        @NotNull Component render(final @NotNull String k1, final @NotNull String v1);
-
-        @NotNull Component render(
-                final @NotNull String k1,
-                final @NotNull String v1,
-                final @NotNull String k2,
-                final @NotNull String v2
-        );
-
-        @NotNull Component render(final @NotNull Map<String, String> placeholders);
-    }
-
-    static final class StaticTemplate implements CompiledTemplate {
-
-        private final String raw;
-        private final Component component;
-
-        StaticTemplate(final String raw, final Component component) {
-            this.raw = raw;
-            this.component = component;
-        }
-
-        @Override
-        public @NotNull String raw() {
-            return raw;
-        }
-
-        @Override
-        public @NotNull Component render() {
-            return component;
-        }
-
-        @Override
-        public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
-            return component;
-        }
-
-        @Override
-        public @NotNull Component render(
-                final @NotNull String k1,
-                final @NotNull String v1,
-                final @NotNull String k2,
-                final @NotNull String v2
-        ) {
-            return component;
-        }
-
-        @Override
-        public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
-            return component;
-        }
-    }
-
-    private static final class AdventureFallbackCompiler implements TemplateCompiler {
-
-        private final MiniMessage miniMessage = MiniMessage.miniMessage();
-
-        @Override
-        public boolean isFastMiniMessage() {
-            return false;
-        }
-
-        @Override
-        public @NotNull CompiledTemplate compile(final @NotNull String template) {
-            if (template.indexOf('<') < 0) return new StaticTemplate(template, Component.text(template));
-            return new AdventureDynamicTemplate(template, miniMessage);
-        }
-    }
-
-    private static final class AdventureDynamicTemplate implements CompiledTemplate {
-
-        private final String raw;
-        private final MiniMessage miniMessage;
-        private final Component noArgs;
-
-        private AdventureDynamicTemplate(final String raw, final MiniMessage miniMessage) {
-            this.raw = raw;
-            this.miniMessage = miniMessage;
-            this.noArgs = miniMessage.deserialize(raw);
-        }
-
-        @Override
-        public @NotNull String raw() {
-            return raw;
-        }
-
-        @Override
-        public @NotNull Component render() {
-            return noArgs;
-        }
-
-        @Override
-        public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
-            return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1));
-        }
-
-        @Override
-        public @NotNull Component render(
-                final @NotNull String k1,
-                final @NotNull String v1,
-                final @NotNull String k2,
-                final @NotNull String v2
-        ) {
-            return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1), Placeholder.unparsed(k2, v2));
-        }
-
-        @Override
-        public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
-            if (placeholders.isEmpty()) return noArgs;
-            final TagResolver[] resolvers = new TagResolver[placeholders.size()];
-            int index = 0;
-            for (final Map.Entry<String, String> entry : placeholders.entrySet()) {
-                resolvers[index++] = Placeholder.unparsed(entry.getKey(), entry.getValue());
-            }
-            return miniMessage.deserialize(raw, resolvers);
-        }
-    }
-
-    private record LocaleBundle(
-            Map<String, CompiledTemplate> scalars,
-            Map<String, List<CompiledTemplate>> lists
-    ) {
-        private static final LocaleBundle EMPTY = new LocaleBundle(Map.of(), Map.of());
-    }
-
-    private record LocaleState(
-            Map<String, LocaleBundle> locales,
-            Map<String, String> aliases
-    ) {
-        private static final LocaleState EMPTY = new LocaleState(Map.of(), Map.of());
-    }
+  private record LocaleState(
+    Map<String, LocaleBundle> locales,
+    Map<String, String> aliases
+  ) {
+    private static final LocaleState EMPTY = new LocaleState(Map.of(), Map.of());
+  }
 }

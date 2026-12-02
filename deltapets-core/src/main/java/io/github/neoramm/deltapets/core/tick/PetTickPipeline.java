@@ -6,8 +6,14 @@ import io.github.neoramm.deltapets.api.tick.PetTickStage;
 import io.github.neoramm.deltapets.core.module.TickStageSink;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Objects;
 import java.util.function.Supplier;
 
 /**
@@ -15,6 +21,7 @@ import java.util.function.Supplier;
  */
 public final class PetTickPipeline implements TickStageSink {
 
+  private static final Logger DEFAULT_LOGGER = LoggerFactory.getLogger(PetTickPipeline.class.getSimpleName());
   private static final PetTickStage[] EMPTY_STAGES = new PetTickStage[0];
   private static final Comparator<StageEntry> STAGE_ORDER =
     Comparator.comparingInt(StageEntry::priority).thenComparingLong(StageEntry::order);
@@ -22,6 +29,7 @@ public final class PetTickPipeline implements TickStageSink {
   private final Object lock = new Object();
   private final List<StageEntry> entries = new ArrayList<>();
   private final @Nullable Supplier<ScheduledTaskHandle> taskStarter;
+  private final Logger logger;
   private long nextOrder;
   private @Nullable ScheduledTaskHandle periodicTask;
   private volatile PetTickStage[] compiled = EMPTY_STAGES;
@@ -31,13 +39,25 @@ public final class PetTickPipeline implements TickStageSink {
    */
   public PetTickPipeline() {
     this.taskStarter = null;
+    this.logger = DEFAULT_LOGGER;
   }
 
   /**
    * Creates a tick pipeline that lazily starts and cancels its periodic task via {@code taskStarter}.
    */
   public PetTickPipeline(final @NotNull Supplier<ScheduledTaskHandle> taskStarter) {
+    this(taskStarter, DEFAULT_LOGGER);
+  }
+
+  /**
+   * Creates a tick pipeline with a periodic task starter and an explicit failure logger.
+   */
+  public PetTickPipeline(
+    final @NotNull Supplier<ScheduledTaskHandle> taskStarter,
+    final @NotNull Logger logger
+  ) {
     this.taskStarter = Objects.requireNonNull(taskStarter, "taskStarter");
+    this.logger = Objects.requireNonNull(logger, "logger");
   }
 
   @Override
@@ -81,7 +101,7 @@ public final class PetTickPipeline implements TickStageSink {
    */
   public void tick(final @NotNull ActivePet pet, final long tickCount) {
     final PetTickStage[] stages = this.compiled;
-    for (int i = 0; i < stages.length; i++) stages[i].tick(pet, tickCount);
+    for (int i = 0; i < stages.length; i++) runStageSafely(stages[i], pet, tickCount);
   }
 
   /**
@@ -92,7 +112,15 @@ public final class PetTickPipeline implements TickStageSink {
     if (stages.length == 0) return;
     for (int p = 0, petCount = pets.size(); p < petCount; p++) {
       final ActivePet pet = pets.get(p);
-      for (int s = 0; s < stages.length; s++) stages[s].tick(pet, tickCount);
+      for (int s = 0; s < stages.length; s++) runStageSafely(stages[s], pet, tickCount);
+    }
+  }
+
+  private void runStageSafely(final PetTickStage stage, final ActivePet pet, final long tickCount) {
+    try {
+      stage.tick(pet, tickCount);
+    } catch (final RuntimeException failure) {
+      logger.error("Pet tick stage {} failed for pet {}", stage.getClass().getName(), pet.uuid(), failure);
     }
   }
 

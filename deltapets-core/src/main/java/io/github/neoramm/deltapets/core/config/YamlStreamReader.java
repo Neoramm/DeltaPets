@@ -11,10 +11,20 @@ import org.yaml.snakeyaml.constructor.SafeConstructor;
 import org.yaml.snakeyaml.error.Mark;
 import org.yaml.snakeyaml.error.MarkedYAMLException;
 import org.yaml.snakeyaml.error.YAMLException;
-import org.yaml.snakeyaml.events.*;
-import org.yaml.snakeyaml.nodes.NodeId;
+import org.yaml.snakeyaml.events.AliasEvent;
+import org.yaml.snakeyaml.events.CollectionEndEvent;
+import org.yaml.snakeyaml.events.CollectionStartEvent;
+import org.yaml.snakeyaml.events.DocumentEndEvent;
+import org.yaml.snakeyaml.events.DocumentStartEvent;
+import org.yaml.snakeyaml.events.Event;
+import org.yaml.snakeyaml.events.MappingEndEvent;
+import org.yaml.snakeyaml.events.MappingStartEvent;
+import org.yaml.snakeyaml.events.ScalarEvent;
+import org.yaml.snakeyaml.events.SequenceEndEvent;
+import org.yaml.snakeyaml.events.SequenceStartEvent;
+import org.yaml.snakeyaml.events.StreamEndEvent;
+import org.yaml.snakeyaml.events.StreamStartEvent;
 import org.yaml.snakeyaml.nodes.Tag;
-import org.yaml.snakeyaml.resolver.Resolver;
 
 import java.io.IOException;
 import java.io.Reader;
@@ -23,12 +33,27 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.regex.Pattern;
 
 final class YamlStreamReader {
 
   private static final int MAX_DEPTH = 64;
-  private static final Resolver SCALAR_RESOLVER = new Resolver();
+  private static final Pattern YAML_12_INT = Pattern.compile(
+    "[-+]?(?:0|[1-9][0-9_]*)|0[xX][0-9a-fA-F_]+|0[oO][0-7_]+"
+  );
+  private static final Pattern YAML_12_FLOAT = Pattern.compile(
+    "[-+]?(?:\\.[0-9]+|(?:0|[1-9][0-9_]*)(?:\\.[0-9_]*)?)(?:[eE][-+]?[0-9]+)?"
+  );
 
   private YamlStreamReader() {
   }
@@ -349,22 +374,53 @@ final class YamlStreamReader {
     if (isNullScalar(scalar)) return null;
     final String value = scalar.getValue();
     final String explicitTag = scalar.getTag();
-    final Tag tag = explicitTag != null
-      ? new Tag(explicitTag)
-      : SCALAR_RESOLVER.resolve(NodeId.scalar, value, scalar.isPlain());
+    if (explicitTag != null) return parseExplicitScalar(value, new Tag(explicitTag));
+    if (!scalar.isPlain()) return value;
+    return parsePlainScalar(value);
+  }
+
+  private static @Nullable Object parseExplicitScalar(final String value, final Tag tag) {
     if (Tag.NULL.equals(tag)) return null;
+    if (Tag.STR.equals(tag)) return value;
     if (Tag.BOOL.equals(tag)) return parseYamlBoolean(value);
     if (Tag.INT.equals(tag)) {
       final Long parsed = tryParseLong(value);
-      if (parsed != null) {
-        return parsed >= Integer.MIN_VALUE && parsed <= Integer.MAX_VALUE ? parsed.intValue() : parsed;
-      }
+      if (parsed != null) return boxIntegral(parsed);
     }
     if (Tag.FLOAT.equals(tag)) {
       final Double parsed = tryParseDouble(value);
       if (parsed != null) return parsed;
     }
     return value;
+  }
+
+  private static Object parsePlainScalar(final String value) {
+    final Boolean bool = resolvePlainBoolean(value);
+    if (bool != null) return bool;
+    final char first = value.charAt(0);
+    if ((first < '0' || first > '9') && first != '-' && first != '+' && first != '.') return value;
+    if (YAML_12_INT.matcher(value).matches()) {
+      final Long parsed = tryParseLong(value);
+      if (parsed != null) return boxIntegral(parsed);
+    }
+    if (first == '.' || YAML_12_FLOAT.matcher(value).matches()) {
+      final Double parsed = tryParseDouble(value);
+      if (parsed != null) return parsed;
+    }
+    return value;
+  }
+
+  private static Number boxIntegral(final Long parsed) {
+    final long value = parsed;
+    return value >= Integer.MIN_VALUE && value <= Integer.MAX_VALUE ? Integer.valueOf((int) value) : parsed;
+  }
+
+  private static @Nullable Boolean resolvePlainBoolean(final String value) {
+    return switch (value) {
+      case "true", "True", "TRUE" -> Boolean.TRUE;
+      case "false", "False", "FALSE" -> Boolean.FALSE;
+      default -> null;
+    };
   }
 
   private static Boolean parseYamlBoolean(final String raw) {
@@ -377,8 +433,14 @@ final class YamlStreamReader {
   }
 
   private static @Nullable Long tryParseLong(final String raw) {
+    final String normalized = raw.replace("_", "");
+    if (normalized.isEmpty()) return null;
     try {
-      return Long.decode(raw.replace("_", ""));
+      if (normalized.startsWith("0x") || normalized.startsWith("0X")) {
+        return Long.parseLong(normalized.substring(2), 16);
+      }
+      if (normalized.startsWith("0o") || normalized.startsWith("0O")) return Long.parseLong(normalized.substring(2), 8);
+      return Long.parseLong(normalized, 10);
     } catch (final NumberFormatException ignored) {
       return null;
     }

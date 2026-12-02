@@ -26,7 +26,11 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.UnmodifiableView;
 
-import java.util.*;
+import java.util.Collection;
+import java.util.List;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiFunction;
 import java.util.function.Function;
@@ -196,8 +200,141 @@ public final class CoreDeltaPetsAPI implements DeltaPetsAPI {
     providers.registerPlaceholderProvider(id, provider);
   }
 
+  /**
+   * Returns a module-scoped {@link DeltaPetsAPI} view attributing registered providers to {@code moduleId}.
+   */
+  public @NotNull DeltaPetsAPI scopedToModule(
+    final @NotNull String moduleId,
+    final @NotNull Runnable activeGuard
+  ) {
+    Objects.requireNonNull(moduleId, "moduleId");
+    Objects.requireNonNull(activeGuard, "activeGuard");
+    if (moduleId.isBlank()) throw new IllegalArgumentException("moduleId must not be blank");
+    return new ScopedModuleDeltaPetsAPI(moduleId, activeGuard);
+  }
+
   @Override
   public void registerCustomItemResolver(final @NotNull String id, final @NotNull CustomItemResolver resolver) {
     providers.registerCustomItemResolver(id, resolver);
+  }
+
+  private final class ScopedModuleDeltaPetsAPI implements DeltaPetsAPI {
+
+    private final String moduleId;
+    private final Runnable activeGuard;
+
+    private ScopedModuleDeltaPetsAPI(final String moduleId, final Runnable activeGuard) {
+      this.moduleId = moduleId;
+      this.activeGuard = activeGuard;
+    }
+
+    @Override
+    public @Nullable PlayerPetProfile profile(final @NotNull UUID playerUuid) {
+      return CoreDeltaPetsAPI.this.profile(playerUuid);
+    }
+
+    @Override
+    public @NotNull @UnmodifiableView List<ActivePet> activePets(final @NotNull UUID playerUuid) {
+      return CoreDeltaPetsAPI.this.activePets(playerUuid);
+    }
+
+    @Override
+    public @Nullable PetSpecies species(final @NotNull String speciesId) {
+      return CoreDeltaPetsAPI.this.species(speciesId);
+    }
+
+    @Override
+    public @NotNull @UnmodifiableView Collection<PetSpecies> allSpecies() {
+      return CoreDeltaPetsAPI.this.allSpecies();
+    }
+
+    @Override
+    public @Nullable PetRarity rarity(final @NotNull String rarityId) {
+      return CoreDeltaPetsAPI.this.rarity(rarityId);
+    }
+
+    @Override
+    public @NotNull @UnmodifiableView Set<String> activeModules() {
+      return CoreDeltaPetsAPI.this.activeModules();
+    }
+
+    @Override
+    public boolean isModuleEnabled(final @NotNull String moduleId) {
+      return CoreDeltaPetsAPI.this.isModuleEnabled(moduleId);
+    }
+
+    @Override
+    public @NotNull CompletableFuture<ItemStack> packagePetToEgg(final @NotNull UUID petUuid) {
+      return CoreDeltaPetsAPI.this.packagePetToEgg(petUuid);
+    }
+
+    @Override
+    public @Nullable SerializedPetData readPetEgg(final @NotNull ItemStack item) {
+      return CoreDeltaPetsAPI.this.readPetEgg(item);
+    }
+
+    @Override
+    public double combinedMultiplier(final @NotNull UUID playerUuid, final @NotNull BoostType type) {
+      return CoreDeltaPetsAPI.this.combinedMultiplier(playerUuid, type);
+    }
+
+    @Override
+    public @Nullable TriggerEngine triggerEngine() {
+      return CoreDeltaPetsAPI.this.triggerEngine();
+    }
+
+    @Override
+    public void registerRenderer(final @NotNull String id, final @NotNull PetRendererFactory factory) {
+      activeGuard.run();
+      providers.registerRenderer(moduleId, id, factory);
+    }
+
+    @Override
+    public void registerPetAnimator(final @NotNull String id, final @NotNull PetAnimationProvider provider) {
+      activeGuard.run();
+      providers.registerPetAnimator(moduleId, id, provider);
+    }
+
+    @Override
+    public void registerPlayerAnimator(final @NotNull String id, final @NotNull PlayerAnimationProvider provider) {
+      activeGuard.run();
+      providers.registerPlayerAnimator(moduleId, id, provider);
+    }
+
+    @Override
+    public void registerXpSource(final @NotNull String id, final @NotNull XpSourceAdapter adapter) {
+      activeGuard.run();
+      providers.registerXpSource(moduleId, id, adapter);
+    }
+
+    @Override
+    public void registerCurrency(final @NotNull String id, final @NotNull CurrencyProvider provider) {
+      activeGuard.run();
+      providers.registerCurrency(moduleId, id, provider);
+    }
+
+    @Override
+    public void registerProtection(final @NotNull String id, final @NotNull ProtectionProvider provider) {
+      activeGuard.run();
+      providers.registerProtection(moduleId, id, provider);
+    }
+
+    @Override
+    public void registerBoostProvider(final @NotNull String id, final @NotNull BoostProvider provider) {
+      activeGuard.run();
+      providers.registerBoostProvider(moduleId, id, provider);
+    }
+
+    @Override
+    public void registerPlaceholderProvider(final @NotNull String id, final @NotNull PetPlaceholderProvider provider) {
+      activeGuard.run();
+      providers.registerPlaceholderProvider(moduleId, id, provider);
+    }
+
+    @Override
+    public void registerCustomItemResolver(final @NotNull String id, final @NotNull CustomItemResolver resolver) {
+      activeGuard.run();
+      providers.registerCustomItemResolver(moduleId, id, resolver);
+    }
   }
 }

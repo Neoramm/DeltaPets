@@ -6,12 +6,14 @@ import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import org.bukkit.Location;
 import org.bukkit.Server;
 import org.bukkit.entity.Entity;
+import org.bukkit.entity.Player;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.scheduler.BukkitTask;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 
 import java.util.Objects;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -77,6 +79,19 @@ public final class CoreSchedulerAdapter implements SchedulerAdapter {
    */
   public boolean isTickQueueAttached() {
     return tickQueueRouter != null;
+  }
+
+  @Override
+  public boolean isFolia() {
+    return detector.isFolia();
+  }
+
+  /**
+   * Resolves an online player through the server bound to this scheduler adapter.
+   */
+  public @Nullable Player findPlayer(final @NotNull UUID playerUuid) {
+    Objects.requireNonNull(playerUuid, "playerUuid");
+    return server.getPlayer(playerUuid);
   }
 
   @Override
@@ -179,24 +194,76 @@ public final class CoreSchedulerAdapter implements SchedulerAdapter {
 
   @Override
   public @NotNull ScheduledTaskHandle runEntity(final @NotNull Entity entity, final @NotNull Runnable task) {
+    return runEntity(entity, task, null);
+  }
+
+  @Override
+  public @NotNull ScheduledTaskHandle runEntity(
+    final @NotNull Entity entity,
+    final @NotNull Runnable task,
+    final @Nullable Runnable onRetired
+  ) {
     Objects.requireNonNull(entity, "entity");
     Objects.requireNonNull(task, "task");
     final RegionTaskRouter router = tickQueueRouter;
-    if (router != null) return router.runEntity(entity, task);
+    if (router != null) return router.runEntity(entity, task, onRetired);
     if (detector.supportsThreadedRegionSchedulers()) {
-      final ScheduledTask scheduled = entity.getScheduler().run(plugin, ignored -> task.run(), null);
-      return scheduled == null ? CANCELLED_NOOP_HANDLE : wrapPaperTask(scheduled);
+      final ScheduledTask scheduled = entity.getScheduler().run(plugin, ignored -> task.run(), onRetired);
+      if (scheduled == null) {
+        if (onRetired != null) onRetired.run();
+        return CANCELLED_NOOP_HANDLE;
+      }
+      return wrapPaperTask(scheduled);
     }
     return wrapBukkitTask(server.getScheduler().runTask(plugin, task));
   }
 
   @Override
+  public @NotNull ScheduledTaskHandle runEntityTimer(
+    final @NotNull Entity entity,
+    final @NotNull Runnable task,
+    final long delayTicks,
+    final long periodTicks,
+    final @Nullable Runnable onRetired
+  ) {
+    Objects.requireNonNull(entity, "entity");
+    Objects.requireNonNull(task, "task");
+    if (delayTicks < 0L) throw new IllegalArgumentException("delayTicks must be >= 0");
+    if (periodTicks <= 0L) throw new IllegalArgumentException("periodTicks must be > 0");
+    final long effectiveDelay = Math.max(1L, delayTicks);
+    if (detector.supportsThreadedRegionSchedulers()) {
+      final ScheduledTask scheduled = entity.getScheduler().runAtFixedRate(
+        plugin,
+        ignored -> task.run(),
+        onRetired,
+        effectiveDelay,
+        periodTicks
+      );
+      if (scheduled == null) {
+        if (onRetired != null) onRetired.run();
+        return CANCELLED_NOOP_HANDLE;
+      }
+      return wrapPaperTask(scheduled);
+    }
+    return wrapBukkitTask(server.getScheduler().runTaskTimer(plugin, task, effectiveDelay, periodTicks));
+  }
+
+  @Override
   public @NotNull ScheduledTaskHandle runLocation(final @NotNull Location location, final @NotNull Runnable task) {
+    return runLocation(location, task, null);
+  }
+
+  @Override
+  public @NotNull ScheduledTaskHandle runLocation(
+    final @NotNull Location location,
+    final @NotNull Runnable task,
+    final @Nullable Runnable onRetired
+  ) {
     Objects.requireNonNull(location, "location");
     Objects.requireNonNull(task, "task");
     if (location.getWorld() == null) throw new IllegalArgumentException("location world must not be null");
     final RegionTaskRouter router = tickQueueRouter;
-    if (router != null) return router.runLocation(location, task);
+    if (router != null) return router.runLocation(location, task, onRetired);
     if (detector.supportsThreadedRegionSchedulers()) {
       return wrapPaperTask(server.getRegionScheduler().run(plugin, location, ignored -> task.run()));
     }

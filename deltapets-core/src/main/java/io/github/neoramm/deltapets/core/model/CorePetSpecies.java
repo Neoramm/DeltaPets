@@ -17,13 +17,27 @@ import java.util.Objects;
  */
 public final class CorePetSpecies implements PetSpecies {
 
-  private final PetCatalogLoader.SpeciesDefinition definition;
+  private volatile PetCatalogLoader.SpeciesDefinition definition;
   private final SparseExtensionMap extensions = new SparseExtensionMap();
 
   /**
    * Creates a runtime species instance wrapping a parsed catalog definition.
    */
   public CorePetSpecies(final @NotNull PetCatalogLoader.SpeciesDefinition definition) {
+    this.definition = Objects.requireNonNull(definition, "definition");
+  }
+
+  /**
+   * Returns the immutable catalog definition backing this species.
+   */
+  public @NotNull PetCatalogLoader.SpeciesDefinition definition() {
+    return definition;
+  }
+
+  /**
+   * Atomically refreshes the catalog definition while preserving active module extensions.
+   */
+  public void updateDefinition(final @NotNull PetCatalogLoader.SpeciesDefinition definition) {
     this.definition = Objects.requireNonNull(definition, "definition");
   }
 

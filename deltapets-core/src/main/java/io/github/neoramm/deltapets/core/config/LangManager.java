@@ -1,10 +1,13 @@
 package io.github.neoramm.deltapets.core.config;
 
 import io.github.neoramm.deltapets.core.config.YamlStreamReader.YamlMap;
+import net.kyori.adventure.identity.Identity;
+import net.kyori.adventure.pointer.Pointered;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.minimessage.MiniMessage;
 import net.kyori.adventure.text.minimessage.tag.resolver.Placeholder;
 import net.kyori.adventure.text.minimessage.tag.resolver.TagResolver;
+import org.jetbrains.annotations.ApiStatus;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Unmodifiable;
@@ -16,7 +19,15 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -163,6 +174,24 @@ public final class LangManager {
   }
 
   /**
+   * Captures an opaque snapshot of the currently loaded locales for rollback on failed reloads.
+   */
+  @ApiStatus.Internal
+  public synchronized @NotNull LocaleSnapshot snapshotState() {
+    return new LocaleSnapshot(defaultLocale, state);
+  }
+
+  /**
+   * Restores a previously captured locale bundle snapshot atomically.
+   */
+  @ApiStatus.Internal
+  public synchronized void restoreState(final @NotNull LocaleSnapshot snapshot) {
+    Objects.requireNonNull(snapshot, "snapshot");
+    this.defaultLocale = snapshot.defaultLocale;
+    this.state = snapshot.state;
+  }
+
+  /**
    * Checks whether a message key was loaded for the given locale or the fallback locale.
    */
   public boolean hasKey(final @NotNull String locale, final @NotNull String key) {
@@ -185,10 +214,29 @@ public final class LangManager {
    * Renders a precompiled static or parameterless message component for the requested locale.
    */
   public @NotNull Component component(final @NotNull String locale, final @NotNull String key) {
+    return component(locale, key, (Pointered) null);
+  }
+
+  /**
+   * Renders a precompiled message component for the requested locale and optional Adventure viewer.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @Nullable Pointered viewer
+  ) {
     Objects.requireNonNull(locale, "locale");
     Objects.requireNonNull(key, "key");
     final CompiledTemplate entry = findEntry(locale, key);
-    return entry == null ? Component.text(key) : entry.render();
+    return entry == null ? Component.text(key) : entry.render(viewer);
+  }
+
+  /**
+   * Renders a precompiled message component resolved against the viewer's locale and identity.
+   */
+  public @NotNull Component component(final @NotNull Pointered viewer, final @NotNull String key) {
+    Objects.requireNonNull(viewer, "viewer");
+    return component(localeFor(viewer), key, viewer);
   }
 
   /**
@@ -200,12 +248,38 @@ public final class LangManager {
     final @NotNull String placeholderKey,
     final @NotNull String placeholderValue
   ) {
+    return component(locale, key, null, placeholderKey, placeholderValue);
+  }
+
+  /**
+   * Renders a precompiled message component for an optional viewer substituting one placeholder pair.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @Nullable Pointered viewer,
+    final @NotNull String placeholderKey,
+    final @NotNull String placeholderValue
+  ) {
     Objects.requireNonNull(locale, "locale");
     Objects.requireNonNull(key, "key");
     Objects.requireNonNull(placeholderKey, "placeholderKey");
     Objects.requireNonNull(placeholderValue, "placeholderValue");
     final CompiledTemplate entry = findEntry(locale, key);
-    return entry == null ? Component.text(key) : entry.render(placeholderKey, placeholderValue);
+    return entry == null ? Component.text(key) : entry.render(viewer, placeholderKey, placeholderValue);
+  }
+
+  /**
+   * Renders a precompiled message component for a viewer substituting one placeholder pair.
+   */
+  public @NotNull Component component(
+    final @NotNull Pointered viewer,
+    final @NotNull String key,
+    final @NotNull String placeholderKey,
+    final @NotNull String placeholderValue
+  ) {
+    Objects.requireNonNull(viewer, "viewer");
+    return component(localeFor(viewer), key, viewer, placeholderKey, placeholderValue);
   }
 
   /**
@@ -219,6 +293,21 @@ public final class LangManager {
     final @NotNull String k2,
     final @NotNull String v2
   ) {
+    return component(locale, key, null, k1, v1, k2, v2);
+  }
+
+  /**
+   * Renders a precompiled message component for an optional viewer substituting two placeholder pairs.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @Nullable Pointered viewer,
+    final @NotNull String k1,
+    final @NotNull String v1,
+    final @NotNull String k2,
+    final @NotNull String v2
+  ) {
     Objects.requireNonNull(locale, "locale");
     Objects.requireNonNull(key, "key");
     Objects.requireNonNull(k1, "k1");
@@ -226,7 +315,22 @@ public final class LangManager {
     Objects.requireNonNull(k2, "k2");
     Objects.requireNonNull(v2, "v2");
     final CompiledTemplate entry = findEntry(locale, key);
-    return entry == null ? Component.text(key) : entry.render(k1, v1, k2, v2);
+    return entry == null ? Component.text(key) : entry.render(viewer, k1, v1, k2, v2);
+  }
+
+  /**
+   * Renders a precompiled message component for a viewer substituting two placeholder pairs.
+   */
+  public @NotNull Component component(
+    final @NotNull Pointered viewer,
+    final @NotNull String key,
+    final @NotNull String k1,
+    final @NotNull String v1,
+    final @NotNull String k2,
+    final @NotNull String v2
+  ) {
+    Objects.requireNonNull(viewer, "viewer");
+    return component(localeFor(viewer), key, viewer, k1, v1, k2, v2);
   }
 
   /**
@@ -237,11 +341,35 @@ public final class LangManager {
     final @NotNull String key,
     final @NotNull Map<String, String> placeholders
   ) {
+    return component(locale, key, null, placeholders);
+  }
+
+  /**
+   * Renders a precompiled message component for an optional viewer substituting all supplied placeholders.
+   */
+  public @NotNull Component component(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @Nullable Pointered viewer,
+    final @NotNull Map<String, String> placeholders
+  ) {
     Objects.requireNonNull(locale, "locale");
     Objects.requireNonNull(key, "key");
     Objects.requireNonNull(placeholders, "placeholders");
     final CompiledTemplate entry = findEntry(locale, key);
-    return entry == null ? Component.text(key) : entry.render(placeholders);
+    return entry == null ? Component.text(key) : entry.render(viewer, placeholders);
+  }
+
+  /**
+   * Renders a precompiled message component for a viewer substituting all supplied placeholders.
+   */
+  public @NotNull Component component(
+    final @NotNull Pointered viewer,
+    final @NotNull String key,
+    final @NotNull Map<String, String> placeholders
+  ) {
+    Objects.requireNonNull(viewer, "viewer");
+    return component(localeFor(viewer), key, viewer, placeholders);
   }
 
   /**
@@ -251,13 +379,29 @@ public final class LangManager {
     final @NotNull String locale,
     final @NotNull String key
   ) {
-    Objects.requireNonNull(locale, "locale");
-    Objects.requireNonNull(key, "key");
-    final List<CompiledTemplate> entries = findListEntry(locale, key);
-    if (entries == null || entries.isEmpty()) return List.of();
-    final List<Component> rendered = new ArrayList<>(entries.size());
-    for (int i = 0; i < entries.size(); i++) rendered.add(entries.get(i).render());
-    return Collections.unmodifiableList(rendered);
+    return componentList(locale, key, (Pointered) null);
+  }
+
+  /**
+   * Renders a precompiled multi-line component list for an optional viewer, returning an empty list if absent.
+   */
+  public @NotNull @Unmodifiable List<Component> componentList(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @Nullable Pointered viewer
+  ) {
+    return componentList(locale, key, viewer, Map.of());
+  }
+
+  /**
+   * Renders a precompiled multi-line component list resolved against the viewer's locale and identity.
+   */
+  public @NotNull @Unmodifiable List<Component> componentList(
+    final @NotNull Pointered viewer,
+    final @NotNull String key
+  ) {
+    Objects.requireNonNull(viewer, "viewer");
+    return componentList(localeFor(viewer), key, viewer, Map.of());
   }
 
   /**
@@ -268,12 +412,36 @@ public final class LangManager {
     final @NotNull String key,
     final @NotNull Map<String, String> placeholders
   ) {
+    return componentList(locale, key, null, placeholders);
+  }
+
+  /**
+   * Renders a precompiled multi-line component list for an optional viewer with placeholder substitution.
+   */
+  public @NotNull @Unmodifiable List<Component> componentList(
+    final @NotNull String locale,
+    final @NotNull String key,
+    final @Nullable Pointered viewer,
+    final @NotNull Map<String, String> placeholders
+  ) {
     Objects.requireNonNull(locale, "locale");
     Objects.requireNonNull(key, "key");
     Objects.requireNonNull(placeholders, "placeholders");
     final List<CompiledTemplate> entries = findListEntry(locale, key);
     if (entries == null || entries.isEmpty()) return List.of();
-    return compiler.renderList(entries, placeholders);
+    return compiler.renderList(entries, viewer, placeholders);
+  }
+
+  /**
+   * Renders a precompiled multi-line component list for a viewer with placeholder substitution.
+   */
+  public @NotNull @Unmodifiable List<Component> componentList(
+    final @NotNull Pointered viewer,
+    final @NotNull String key,
+    final @NotNull Map<String, String> placeholders
+  ) {
+    Objects.requireNonNull(viewer, "viewer");
+    return componentList(localeFor(viewer), key, viewer, placeholders);
   }
 
   /**
@@ -370,6 +538,11 @@ public final class LangManager {
     }
   }
 
+  private @NotNull String localeFor(final @NotNull Pointered viewer) {
+    final Locale viewerLocale = viewer.get(Identity.LOCALE).orElse(null);
+    return viewerLocale == null ? defaultLocale : viewerLocale.toString();
+  }
+
   private static boolean shouldLoadSection(final String topKey, final ModulesConfig modules) {
     final String ownerModule = MODULE_SECTION_OWNERS.get(topKey.toLowerCase(Locale.ROOT));
     return ownerModule == null || modules.isModuleEnabled(ownerModule);
@@ -436,13 +609,14 @@ public final class LangManager {
 
     default @NotNull @Unmodifiable List<Component> renderList(
       final @NotNull List<CompiledTemplate> entries,
+      final @Nullable Pointered viewer,
       final @NotNull Map<String, String> placeholders
     ) {
       final List<Component> rendered = new ArrayList<>(entries.size());
       if (placeholders.isEmpty()) {
-        for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render());
+        for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render(viewer));
       } else {
-        for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render(placeholders));
+        for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render(viewer, placeholders));
       }
       return Collections.unmodifiableList(rendered);
     }
@@ -451,18 +625,47 @@ public final class LangManager {
   interface CompiledTemplate {
     @NotNull String raw();
 
-    @NotNull Component render();
+    default @NotNull Component render() {
+      return render((Pointered) null);
+    }
 
-    @NotNull Component render(final @NotNull String k1, final @NotNull String v1);
+    @NotNull Component render(final @Nullable Pointered viewer);
+
+    default @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
+      return render(null, k1, v1);
+    }
 
     @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull String k1,
+      final @NotNull String v1
+    );
+
+    default @NotNull Component render(
+      final @NotNull String k1,
+      final @NotNull String v1,
+      final @NotNull String k2,
+      final @NotNull String v2
+    ) {
+      return render(null, k1, v1, k2, v2);
+    }
+
+    @NotNull Component render(
+      final @Nullable Pointered viewer,
       final @NotNull String k1,
       final @NotNull String v1,
       final @NotNull String k2,
       final @NotNull String v2
     );
 
-    @NotNull Component render(final @NotNull Map<String, String> placeholders);
+    default @NotNull Component render(final @NotNull Map<String, String> placeholders) {
+      return render(null, placeholders);
+    }
+
+    @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull Map<String, String> placeholders
+    );
   }
 
   static final class StaticTemplate implements CompiledTemplate {
@@ -481,17 +684,22 @@ public final class LangManager {
     }
 
     @Override
-    public @NotNull Component render() {
-      return component;
-    }
-
-    @Override
-    public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
+    public @NotNull Component render(final @Nullable Pointered viewer) {
       return component;
     }
 
     @Override
     public @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull String k1,
+      final @NotNull String v1
+    ) {
+      return component;
+    }
+
+    @Override
+    public @NotNull Component render(
+      final @Nullable Pointered viewer,
       final @NotNull String k1,
       final @NotNull String v1,
       final @NotNull String k2,
@@ -501,7 +709,10 @@ public final class LangManager {
     }
 
     @Override
-    public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
+    public @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull Map<String, String> placeholders
+    ) {
       return component;
     }
   }
@@ -540,34 +751,81 @@ public final class LangManager {
     }
 
     @Override
-    public @NotNull Component render() {
-      return noArgs;
-    }
-
-    @Override
-    public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
-      return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1));
+    public @NotNull Component render(final @Nullable Pointered viewer) {
+      if (viewer == null) return noArgs;
+      final String viewerName = viewer.get(Identity.NAME).orElse(null);
+      if (viewerName == null) return miniMessage.deserialize(raw, viewer);
+      return miniMessage.deserialize(
+        raw,
+        viewer,
+        Placeholder.unparsed("player", viewerName),
+        Placeholder.unparsed("name", viewerName)
+      );
     }
 
     @Override
     public @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull String k1,
+      final @NotNull String v1
+    ) {
+      if (viewer == null) return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1));
+      final String viewerName = viewer.get(Identity.NAME).orElse(null);
+      if (viewerName == null) return miniMessage.deserialize(raw, viewer, Placeholder.unparsed(k1, v1));
+      return miniMessage.deserialize(
+        raw,
+        viewer,
+        Placeholder.unparsed(k1, v1),
+        Placeholder.unparsed("player", viewerName),
+        Placeholder.unparsed("name", viewerName)
+      );
+    }
+
+    @Override
+    public @NotNull Component render(
+      final @Nullable Pointered viewer,
       final @NotNull String k1,
       final @NotNull String v1,
       final @NotNull String k2,
       final @NotNull String v2
     ) {
-      return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1), Placeholder.unparsed(k2, v2));
+      if (viewer == null) {
+        return miniMessage.deserialize(raw, Placeholder.unparsed(k1, v1), Placeholder.unparsed(k2, v2));
+      }
+      final String viewerName = viewer.get(Identity.NAME).orElse(null);
+      if (viewerName == null) {
+        return miniMessage.deserialize(raw, viewer, Placeholder.unparsed(k1, v1), Placeholder.unparsed(k2, v2));
+      }
+      return miniMessage.deserialize(
+        raw,
+        viewer,
+        Placeholder.unparsed(k1, v1),
+        Placeholder.unparsed(k2, v2),
+        Placeholder.unparsed("player", viewerName),
+        Placeholder.unparsed("name", viewerName)
+      );
     }
 
     @Override
-    public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
-      if (placeholders.isEmpty()) return noArgs;
-      final TagResolver[] resolvers = new TagResolver[placeholders.size()];
+    public @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull Map<String, String> placeholders
+    ) {
+      if (placeholders.isEmpty()) return render(viewer);
+      final String viewerName = viewer == null ? null : viewer.get(Identity.NAME).orElse(null);
+      final int extra = viewerName == null ? 0 : 2;
+      final TagResolver[] resolvers = new TagResolver[placeholders.size() + extra];
       int index = 0;
       for (final Map.Entry<String, String> entry : placeholders.entrySet()) {
         resolvers[index++] = Placeholder.unparsed(entry.getKey(), entry.getValue());
       }
-      return miniMessage.deserialize(raw, resolvers);
+      if (viewerName != null) {
+        resolvers[index++] = Placeholder.unparsed("player", viewerName);
+        resolvers[index] = Placeholder.unparsed("name", viewerName);
+      }
+      return viewer == null
+        ? miniMessage.deserialize(raw, resolvers)
+        : miniMessage.deserialize(raw, viewer, resolvers);
     }
   }
 
@@ -583,5 +841,20 @@ public final class LangManager {
     Map<String, String> aliases
   ) {
     private static final LocaleState EMPTY = new LocaleState(Map.of(), Map.of());
+  }
+
+  /**
+   * Opaque immutable snapshot of loaded language bundles used to roll back failed hot reloads.
+   */
+  @ApiStatus.Internal
+  public static final class LocaleSnapshot {
+
+    private final String defaultLocale;
+    private final LocaleState state;
+
+    private LocaleSnapshot(final String defaultLocale, final LocaleState state) {
+      this.defaultLocale = defaultLocale;
+      this.state = state;
+    }
   }
 }

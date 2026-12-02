@@ -1,9 +1,11 @@
 package io.github.neoramm.deltapets.core.model;
 
+import io.github.neoramm.deltapets.api.extension.ExtensionHolder;
 import io.github.neoramm.deltapets.api.extension.ExtensionKey;
 import io.github.neoramm.deltapets.api.model.ActivePet;
 import io.github.neoramm.deltapets.api.model.PetSnapshot;
 import io.github.neoramm.deltapets.api.model.PlayerPetProfile;
+import io.github.neoramm.deltapets.api.storage.ModuleDataSerializer;
 import io.github.neoramm.deltapets.api.storage.SerializedPetData;
 import io.github.neoramm.deltapets.core.extension.SparseExtensionMap;
 import io.github.neoramm.deltapets.storage.spi.PlayerStorageRecord;
@@ -12,12 +14,26 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.UnmodifiableView;
 
-import java.util.*;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
 
 /**
  * Player pet profile managing preferences, zero-allocation indexed active slots, owned pets, and sparse extensions.
  */
 public final class CorePlayerProfile implements PlayerPetProfile {
+
+  private static final VarHandle SLOT_PETS_ELEMENT =
+    MethodHandles.arrayElementVarHandle(CoreActivePet[].class);
 
   private final Object lock = new Object();
   private final UUID playerUuid;
@@ -158,7 +174,7 @@ public final class CorePlayerProfile implements PlayerPetProfile {
   public @Nullable ActivePet activePetInSlot(final int slot) {
     final CoreActivePet[] slots = this.slotPets;
     if (slot < 0 || slot >= slots.length) return null;
-    return slots[slot];
+    return (CoreActivePet) SLOT_PETS_ELEMENT.getVolatile(slots, slot);
   }
 
   @Override
@@ -181,7 +197,7 @@ public final class CorePlayerProfile implements PlayerPetProfile {
     Objects.requireNonNull(petUuid, "petUuid");
     final CoreActivePet[] slots = this.slotPets;
     for (int i = 0; i < slots.length; i++) {
-      final CoreActivePet pet = slots[i];
+      final CoreActivePet pet = (CoreActivePet) SLOT_PETS_ELEMENT.getVolatile(slots, i);
       if (pet != null && pet.uuid().equals(petUuid)) return pet;
     }
     return null;
@@ -245,7 +261,7 @@ public final class CorePlayerProfile implements PlayerPetProfile {
       if (findActivePet(pet.uuid()) != null) {
         throw new IllegalStateException("Pet " + pet.uuid() + " is already summoned");
       }
-      slotPets[slot] = pet;
+      SLOT_PETS_ELEMENT.setVolatile(slotPets, slot, pet);
       activePetsBacking.add(pet);
       activePetsSnapshot = List.copyOf(activePetsBacking);
       putOwnedPetLocked(pet.snapshot());
@@ -286,7 +302,7 @@ public final class CorePlayerProfile implements PlayerPetProfile {
         pet.activeSlot(-1);
         putOwnedPetLocked(pet.snapshot());
       }
-      Arrays.fill(slotPets, null);
+      for (int i = 0; i < slotPets.length; i++) SLOT_PETS_ELEMENT.setVolatile(slotPets, i, null);
       activePetsBacking.clear();
       activePetsSnapshot = List.of();
       refreshOwnedSnapshotLocked();
@@ -363,6 +379,71 @@ public final class CorePlayerProfile implements PlayerPetProfile {
   }
 
   /**
+   * Hydrates newly enabled module payloads from {@code record} without overwriting existing live state.
+   */
+  public void mergeModulePayloads(
+    final @NotNull PlayerStorageRecord record,
+    final @NotNull Set<String> targetModules,
+    final @Nullable SerializerRegistry serializers
+  ) {
+    Objects.requireNonNull(record, "record");
+    Objects.requireNonNull(targetModules, "targetModules");
+    if (serializers == null || serializers.isEmpty() || targetModules.isEmpty()) return;
+
+    if (!record.modulePayloads().isEmpty()) {
+      final Map<String, byte[]> missingProfile = filterMissingPayloads(
+        record.modulePayloads(),
+        targetModules,
+        serializers,
+        this
+      );
+      if (!missingProfile.isEmpty()) serializers.deserializeExtensions(missingProfile, this);
+    }
+
+    final List<SerializedPetData> pets = record.pets();
+    if (pets.isEmpty()) return;
+    synchronized (lock) {
+      boolean updatedOwned = false;
+      for (int i = 0; i < pets.size(); i++) {
+        final SerializedPetData petData = pets.get(i);
+        final CoreActivePet live = findActivePet(petData.petUuid());
+        final PetSnapshot existingSnapshot = ownedById.get(petData.petUuid());
+        if (live == null && existingSnapshot == null) continue;
+        final Map<String, byte[]> incoming = petData.modulePayloads();
+        if (incoming.isEmpty()) continue;
+
+        if (live != null) {
+          final Map<String, byte[]> missingLive = filterMissingPayloads(incoming, targetModules, serializers, live);
+          if (!missingLive.isEmpty()) serializers.deserializeExtensions(missingLive, live);
+        }
+
+        if (existingSnapshot != null) {
+          final Map<String, byte[]> mergedPayloads = mergeSnapshotPayloads(
+            existingSnapshot.modulePayloads(),
+            incoming,
+            targetModules,
+            serializers
+          );
+          if (mergedPayloads != null) {
+            putOwnedPetLocked(new PetSnapshot(
+              existingSnapshot.uuid(),
+              existingSnapshot.ownerUuid(),
+              existingSnapshot.speciesId(),
+              existingSnapshot.customName(),
+              existingSnapshot.activeSlot(),
+              existingSnapshot.activeSkin(),
+              existingSnapshot.packagedAsEgg(),
+              mergedPayloads
+            ));
+            updatedOwned = true;
+          }
+        }
+      }
+      if (updatedOwned) refreshOwnedSnapshotLocked();
+    }
+  }
+
+  /**
    * Indicates whether this profile currently allocates internal storage for module extensions.
    */
   public boolean hasAllocatedExtensions() {
@@ -373,7 +454,7 @@ public final class CorePlayerProfile implements PlayerPetProfile {
     for (int i = 0; i < slotPets.length; i++) {
       final CoreActivePet pet = slotPets[i];
       if (pet == null || !pet.uuid().equals(petUuid)) continue;
-      slotPets[i] = null;
+      SLOT_PETS_ELEMENT.setVolatile(slotPets, i, null);
       activePetsBacking.remove(pet);
       activePetsSnapshot = activePetsBacking.isEmpty() ? List.of() : List.copyOf(activePetsBacking);
       pet.activeSlot(-1);
@@ -416,5 +497,45 @@ public final class CorePlayerProfile implements PlayerPetProfile {
       filtered.put(entry.getKey(), entry.getValue());
     }
     return filtered == null ? Map.of() : Collections.unmodifiableMap(filtered);
+  }
+
+  private static Map<String, byte[]> filterMissingPayloads(
+    final Map<String, byte[]> payloads,
+    final Set<String> targetModules,
+    final SerializerRegistry serializers,
+    final ExtensionHolder target
+  ) {
+    Map<String, byte[]> filtered = null;
+    for (final Map.Entry<String, byte[]> entry : payloads.entrySet()) {
+      final String compositeKey = entry.getKey();
+      final String moduleId = SerializerRegistry.moduleIdOf(compositeKey);
+      if (moduleId == null || !targetModules.contains(moduleId)) continue;
+      final ModuleDataSerializer<?> serializer = serializers.find(compositeKey);
+      if (serializer == null || target.hasExtension(serializer.key())) continue;
+      if (filtered == null) filtered = new HashMap<>(4);
+      filtered.put(compositeKey, entry.getValue());
+    }
+    return filtered == null ? Map.of() : Collections.unmodifiableMap(filtered);
+  }
+
+  private static @Nullable Map<String, byte[]> mergeSnapshotPayloads(
+    final Map<String, byte[]> existing,
+    final Map<String, byte[]> incoming,
+    final Set<String> targetModules,
+    final SerializerRegistry serializers
+  ) {
+    Map<String, byte[]> merged = null;
+    for (final Map.Entry<String, byte[]> entry : incoming.entrySet()) {
+      final String compositeKey = entry.getKey();
+      final String moduleId = SerializerRegistry.moduleIdOf(compositeKey);
+      if (moduleId == null || !targetModules.contains(moduleId)) continue;
+      if (!serializers.contains(compositeKey) || existing.containsKey(compositeKey)) continue;
+      if (merged == null) {
+        merged = new HashMap<>(existing.size() + 4);
+        merged.putAll(existing);
+      }
+      merged.put(compositeKey, entry.getValue());
+    }
+    return merged == null ? null : Collections.unmodifiableMap(merged);
   }
 }

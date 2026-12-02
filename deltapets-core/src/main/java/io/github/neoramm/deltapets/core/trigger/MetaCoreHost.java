@@ -28,6 +28,23 @@ final class MetaCoreHost {
     }
   }
 
+  static @Nullable TriggerEngine sharedEngineIfAvailable() {
+    if (!isAvailable()) return null;
+    try {
+      final ClassLoader loader = MetaCoreHost.class.getClassLoader();
+      final Class<?> metaCoreClass = Class.forName(METACORE_CLASS, true, loader);
+      final MethodHandle triggersMethod = MethodHandles.publicLookup().findStatic(
+        metaCoreClass,
+        "triggers",
+        MethodType.methodType(PaperTriggers.class)
+      );
+      final PaperTriggers paper = (PaperTriggers) triggersMethod.invokeExact();
+      return paper.engine();
+    } catch (final Throwable t) {
+      throw new IllegalStateException("Failed to resolve shared MetaCore trigger engine", t);
+    }
+  }
+
   static ReactiveEngineBootstrap.EngineHost createShared(
     final String moduleId,
     final @Nullable CoreSchedulerAdapter schedulerAdapter,

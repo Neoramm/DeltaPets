@@ -7,6 +7,7 @@ import io.github.neoramm.deltapets.api.storage.SchemaMigration;
 import io.github.neoramm.deltapets.api.trigger.PetKeys;
 import io.github.neoramm.deltapets.api.trigger.PetTriggerTypes;
 import io.github.neoramm.deltapets.core.config.ModulesConfig;
+import io.github.neoramm.deltapets.core.registry.ProviderRegistry;
 import io.github.neoramm.deltapets.storage.spi.SerializerRegistry;
 import io.github.neoramm.triggerengine.core.runtime.TriggerEngine;
 import org.jetbrains.annotations.NotNull;
@@ -15,7 +16,14 @@ import org.jetbrains.annotations.Unmodifiable;
 import org.slf4j.Logger;
 
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -31,6 +39,7 @@ public final class ModuleLifecycleManager {
   private final SerializerRegistry serializerRegistry;
   private final TickStageSink tickStageSink;
   private final ModuleServiceRegistry serviceRegistry;
+  private final @Nullable ProviderRegistry providerRegistry;
   private final Consumer<String> extensionCleaner;
   private final Supplier<ReactiveBindings> reactiveBindingsSupplier;
 
@@ -53,6 +62,35 @@ public final class ModuleLifecycleManager {
     final @NotNull Consumer<String> extensionCleaner,
     final @NotNull Supplier<ReactiveBindings> reactiveBindingsSupplier
   ) {
+    this(
+      api,
+      dataDirectory,
+      logger,
+      scheduler,
+      serializerRegistry,
+      tickStageSink,
+      serviceRegistry,
+      null,
+      extensionCleaner,
+      reactiveBindingsSupplier
+    );
+  }
+
+  /**
+   * Creates a lifecycle manager wired to core runtime registries including provider cleanup.
+   */
+  public ModuleLifecycleManager(
+    final @NotNull DeltaPetsAPI api,
+    final @NotNull Path dataDirectory,
+    final @NotNull Logger logger,
+    final @NotNull SchedulerAdapter scheduler,
+    final @NotNull SerializerRegistry serializerRegistry,
+    final @NotNull TickStageSink tickStageSink,
+    final @NotNull ModuleServiceRegistry serviceRegistry,
+    final @Nullable ProviderRegistry providerRegistry,
+    final @NotNull Consumer<String> extensionCleaner,
+    final @NotNull Supplier<ReactiveBindings> reactiveBindingsSupplier
+  ) {
     this.api = Objects.requireNonNull(api, "api");
     this.dataDirectory = Objects.requireNonNull(dataDirectory, "dataDirectory");
     this.logger = Objects.requireNonNull(logger, "logger");
@@ -60,6 +98,7 @@ public final class ModuleLifecycleManager {
     this.serializerRegistry = Objects.requireNonNull(serializerRegistry, "serializerRegistry");
     this.tickStageSink = Objects.requireNonNull(tickStageSink, "tickStageSink");
     this.serviceRegistry = Objects.requireNonNull(serviceRegistry, "serviceRegistry");
+    this.providerRegistry = providerRegistry;
     this.extensionCleaner = Objects.requireNonNull(extensionCleaner, "extensionCleaner");
     this.reactiveBindingsSupplier = Objects.requireNonNull(reactiveBindingsSupplier, "reactiveBindingsSupplier");
   }
@@ -172,12 +211,41 @@ public final class ModuleLifecycleManager {
   }
 
   /**
-   * Hot-reloads module state against {@code newConfig}, disabling removed modules and starting newly enabled ones.
+   * Resolves and instantiates modules newly added by {@code newConfig} prior to executing migrations and reload.
    */
-  public synchronized void reload(final @NotNull ModulesConfig newConfig) {
+  public synchronized @NotNull PreparedReload prepareReload(final @NotNull ModulesConfig newConfig) {
     Objects.requireNonNull(newConfig, "newConfig");
     final DependencyGraphValidator.Resolution<ModuleDescriptor> newPlan = resolvePlan(newConfig);
     final List<ModuleDescriptor> nextOrder = newPlan.enableOrder();
+    final Map<String, FeatureModule> preparedMap = new LinkedHashMap<>();
+    final List<FeatureModule> newlyAdded = new ArrayList<>();
+    for (int i = 0; i < nextOrder.size(); i++) {
+      final ModuleDescriptor descriptor = nextOrder.get(i);
+      if (activeById.containsKey(descriptor.id())) continue;
+      final FeatureModule module = instantiateAndVerify(descriptor);
+      preparedMap.put(descriptor.id(), module);
+      newlyAdded.add(module);
+    }
+    return new PreparedReload(
+      nextOrder,
+      Collections.unmodifiableMap(preparedMap),
+      List.copyOf(newlyAdded)
+    );
+  }
+
+  /**
+   * Hot-reloads module state against {@code newConfig}, disabling removed modules and starting newly enabled ones.
+   */
+  public synchronized void reload(final @NotNull ModulesConfig newConfig) {
+    reload(prepareReload(newConfig));
+  }
+
+  /**
+   * Applies a previously prepared hot-reload plan, reusing instantiated newly added modules.
+   */
+  public synchronized void reload(final @NotNull PreparedReload prepared) {
+    Objects.requireNonNull(prepared, "prepared");
+    final List<ModuleDescriptor> nextOrder = prepared.enableOrder();
     final Set<String> nextIds = new LinkedHashSet<>(nextOrder.size() * 2);
     for (int i = 0; i < nextOrder.size(); i++) nextIds.add(nextOrder.get(i).id());
 
@@ -200,7 +268,9 @@ public final class ModuleLifecycleManager {
       for (int i = 0; i < nextOrder.size(); i++) {
         final ModuleDescriptor descriptor = nextOrder.get(i);
         if (activeById.containsKey(descriptor.id())) continue;
-        enableSingleModule(instantiateAndVerify(descriptor), reactive, newlyEnabled);
+        final FeatureModule preInstantiated = prepared.newById().get(descriptor.id());
+        final FeatureModule module = preInstantiated != null ? preInstantiated : instantiateAndVerify(descriptor);
+        enableSingleModule(module, reactive, newlyEnabled);
       }
       activeOrder.clear();
       for (int i = 0; i < nextOrder.size(); i++) activeOrder.add(activeById.get(nextOrder.get(i).id()));
@@ -298,7 +368,7 @@ public final class ModuleLifecycleManager {
     return Objects.requireNonNullElse(reactiveBindingsSupplier.get(), ReactiveBindings.NONE);
   }
 
-  private CoreModuleContext createContext(final String moduleId, final ReactiveBindings reactive) {
+  private CoreModuleContext createContext(final String moduleId, final ReactiveBindings ignoredReactive) {
     return new CoreModuleContext(
       moduleId,
       api,
@@ -309,9 +379,8 @@ public final class ModuleLifecycleManager {
       serviceRegistry,
       tickStageSink,
       serializerRegistry,
-      reactive.engine(),
-      reactive.petKeys(),
-      reactive.petTriggerTypes()
+      providerRegistry,
+      reactiveBindingsSupplier
     );
   }
 
@@ -349,6 +418,16 @@ public final class ModuleLifecycleManager {
      * Empty bindings indicating the reactive trigger engine is disabled.
      */
     public static final ReactiveBindings NONE = new ReactiveBindings(null, null, null);
+  }
+
+  /**
+   * Pre-instantiated hot-reload plan separating newly added modules for migration before enabling.
+   */
+  public record PreparedReload(
+    @NotNull @Unmodifiable List<ModuleDescriptor> enableOrder,
+    @NotNull @Unmodifiable Map<String, FeatureModule> newById,
+    @NotNull @Unmodifiable List<FeatureModule> newModules
+  ) {
   }
 
   private record ActiveEntry(FeatureModule module, CoreModuleContext context) {

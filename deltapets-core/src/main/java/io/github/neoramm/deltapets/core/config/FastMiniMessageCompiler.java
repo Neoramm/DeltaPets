@@ -2,15 +2,28 @@ package io.github.neoramm.deltapets.core.config;
 
 import io.github.neoramm.fastminimessage.v2.MiniMessageCompiler;
 import io.github.neoramm.fastminimessage.v2.ResolverRegistry;
-import io.github.neoramm.fastminimessage.v2.model.*;
+import io.github.neoramm.fastminimessage.v2.model.PayloadSchema;
+import io.github.neoramm.fastminimessage.v2.model.Placeholder;
+import io.github.neoramm.fastminimessage.v2.model.PreComponentTree;
+import io.github.neoramm.fastminimessage.v2.model.RenderScope;
+import io.github.neoramm.fastminimessage.v2.model.RuntimeTagBridge;
+import io.github.neoramm.fastminimessage.v2.model.TagResolver;
 import io.github.neoramm.fastminimessage.v2.tag.CompileContext;
 import io.github.neoramm.fastminimessage.v2.tag.TagArgs;
+import net.kyori.adventure.identity.Identity;
+import net.kyori.adventure.pointer.Pointered;
 import net.kyori.adventure.text.Component;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.Unmodifiable;
 
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 
 final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
 
@@ -22,24 +35,32 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
     final PayloadSchema.Builder schemaBuilder = PayloadSchema.builderWithDefaults();
     final LangPlaceholder[] placeholders = LangPlaceholder.values();
     final Map<String, PayloadSchema.Key<String>> keys = new HashMap<>(placeholders.length * 2);
-    for (LangPlaceholder langPlaceholder : placeholders) {
+    for (final LangPlaceholder langPlaceholder : placeholders) {
       final String name = langPlaceholder.key();
       keys.put(name, schemaBuilder.optionalKey(name, String.class));
     }
     SCHEMA = schemaBuilder.build();
     KEYS_BY_NAME = Map.copyOf(keys);
     final ResolverRegistry registry = ResolverRegistry.withDefaults(SCHEMA);
-    for (LangPlaceholder placeholder : placeholders) {
+    for (final LangPlaceholder placeholder : placeholders) {
       final String name = placeholder.key();
       final PayloadSchema.Key<String> key = keys.get(name);
+      final boolean viewerNameFallback = "player".equals(name) || "name".equals(name);
       registry.registerPlaceholder(
         name,
         (final TagArgs args, final CompileContext context) -> {
           final Component fallback = fallbackComponent(context.name(), args);
           return (final RenderScope scope) -> {
             final String value = scope.payloadOrNull(key);
-            if (value == null) return fallback;
-            return value.isEmpty() ? Component.empty() : Component.text(value);
+            if (value != null) return value.isEmpty() ? Component.empty() : Component.text(value);
+            if (viewerNameFallback) {
+              final Pointered viewer = scope.viewer();
+              if (viewer != null) {
+                final String viewerName = viewer.get(Identity.NAME).orElse(null);
+                if (viewerName != null) return viewerName.isEmpty() ? Component.empty() : Component.text(viewerName);
+              }
+            }
+            return fallback;
           };
         }
       );
@@ -62,9 +83,10 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
   @Override
   public @NotNull @Unmodifiable List<Component> renderList(
     final @NotNull List<LangManager.CompiledTemplate> entries,
+    final @Nullable Pointered viewer,
     final @NotNull Map<String, String> placeholders
   ) {
-    if (placeholders.isEmpty()) {
+    if (viewer == null && placeholders.isEmpty()) {
       final List<Component> rendered = new ArrayList<>(entries.size());
       for (int i = 0, size = entries.size(); i < size; i++) rendered.add(entries.get(i).render());
       return Collections.unmodifiableList(rendered);
@@ -74,9 +96,9 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
     for (int i = 0, size = entries.size(); i < size; i++) {
       final LangManager.CompiledTemplate entry = entries.get(i);
       if (entry instanceof final DynamicTreeTemplate dynamic) {
-        if (sharedScope == null) sharedScope = populateScope(placeholders);
+        if (sharedScope == null) sharedScope = populateScope(viewer, placeholders);
         rendered.add(dynamic.tree.render(sharedScope));
-      } else rendered.add(entry.render(placeholders));
+      } else rendered.add(entry.render(viewer, placeholders));
     }
     return Collections.unmodifiableList(rendered);
   }
@@ -109,8 +131,12 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
     return null;
   }
 
-  private static RenderScope.Mutable populateScope(final Map<String, String> placeholders) {
-    final RenderScope.Mutable scope = RenderScope.mutable(SCHEMA);
+  private static RenderScope.Mutable populateScope(
+    final @Nullable Pointered viewer,
+    final Map<String, String> placeholders
+  ) {
+    final RenderScope.Mutable scope = RenderScope.mutable(SCHEMA).viewer(viewer);
+    if (placeholders.isEmpty()) return scope;
     List<RuntimeTagBridge> unknownBridges = null;
     for (final Map.Entry<String, String> entry : placeholders.entrySet()) {
       final String keyName = Objects.requireNonNull(entry.getKey(), "placeholder key");
@@ -176,14 +202,19 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
     }
 
     @Override
-    public @NotNull Component render() {
-      return tree.render();
+    public @NotNull Component render(final @Nullable Pointered viewer) {
+      if (viewer == null) return tree.render();
+      return tree.render(RenderScope.mutable(SCHEMA).viewer(viewer));
     }
 
     @Override
-    public @NotNull Component render(final @NotNull String k1, final @NotNull String v1) {
+    public @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull String k1,
+      final @NotNull String v1
+    ) {
       final PayloadSchema.Key<String> key1 = findKey(k1);
-      final RenderScope.Mutable scope = RenderScope.mutable(SCHEMA);
+      final RenderScope.Mutable scope = RenderScope.mutable(SCHEMA).viewer(viewer);
       if (key1 != null) scope.payload(key1, v1);
       else scope.payload(PayloadSchema.RUNTIME_TAGS_KEY, Placeholder.ofUnparsed(k1, v1));
       return tree.render(scope);
@@ -191,6 +222,7 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
 
     @Override
     public @NotNull Component render(
+      final @Nullable Pointered viewer,
       final @NotNull String k1,
       final @NotNull String v1,
       final @NotNull String k2,
@@ -198,7 +230,7 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
     ) {
       final PayloadSchema.Key<String> key1 = findKey(k1);
       final PayloadSchema.Key<String> key2 = findKey(k2);
-      final RenderScope.Mutable scope = RenderScope.mutable(SCHEMA);
+      final RenderScope.Mutable scope = RenderScope.mutable(SCHEMA).viewer(viewer);
       if (key1 != null && key2 != null) {
         scope.payload(key1, v1);
         scope.payload(key2, v2);
@@ -207,9 +239,12 @@ final class FastMiniMessageCompiler implements LangManager.TemplateCompiler {
     }
 
     @Override
-    public @NotNull Component render(final @NotNull Map<String, String> placeholders) {
-      if (placeholders.isEmpty()) return tree.render();
-      return tree.render(populateScope(placeholders));
+    public @NotNull Component render(
+      final @Nullable Pointered viewer,
+      final @NotNull Map<String, String> placeholders
+    ) {
+      if (placeholders.isEmpty()) return render(viewer);
+      return tree.render(populateScope(viewer, placeholders));
     }
   }
 }

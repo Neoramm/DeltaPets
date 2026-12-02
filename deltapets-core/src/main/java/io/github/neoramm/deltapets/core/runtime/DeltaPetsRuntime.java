@@ -5,21 +5,39 @@ import io.github.neoramm.deltapets.api.model.ActivePet;
 import io.github.neoramm.deltapets.api.model.PetSnapshot;
 import io.github.neoramm.deltapets.api.model.PetSpecies;
 import io.github.neoramm.deltapets.api.module.FeatureModule;
+import io.github.neoramm.deltapets.api.scheduler.ScheduledTaskHandle;
 import io.github.neoramm.deltapets.api.scheduler.SchedulerAdapter;
+import io.github.neoramm.deltapets.api.storage.ModuleDataSerializer;
 import io.github.neoramm.deltapets.api.storage.SchemaMigration;
 import io.github.neoramm.deltapets.api.storage.SerializedPetData;
-import io.github.neoramm.deltapets.core.config.*;
+import io.github.neoramm.deltapets.core.config.CoreConfig;
+import io.github.neoramm.deltapets.core.config.LangManager;
+import io.github.neoramm.deltapets.core.config.ModulesConfig;
+import io.github.neoramm.deltapets.core.config.PetCatalogLoader;
+import io.github.neoramm.deltapets.core.config.RaritiesConfig;
+import io.github.neoramm.deltapets.core.config.SelectiveResourceExtractor;
+import io.github.neoramm.deltapets.core.config.StorageConfigLoader;
+import io.github.neoramm.deltapets.core.config.WorldsConfig;
 import io.github.neoramm.deltapets.core.model.CoreActivePet;
+import io.github.neoramm.deltapets.core.model.CorePetSpecies;
 import io.github.neoramm.deltapets.core.model.CorePlayerProfile;
 import io.github.neoramm.deltapets.core.module.ModuleDescriptor;
 import io.github.neoramm.deltapets.core.module.ModuleLifecycleManager;
 import io.github.neoramm.deltapets.core.module.ModuleServiceRegistry;
 import io.github.neoramm.deltapets.core.nbt.PetEggCodec;
 import io.github.neoramm.deltapets.core.registry.ProviderRegistry;
+import io.github.neoramm.deltapets.core.scheduler.CoreSchedulerAdapter;
 import io.github.neoramm.deltapets.core.tick.PetTickPipeline;
+import io.github.neoramm.deltapets.core.trigger.PetTriggerDispatcher;
 import io.github.neoramm.deltapets.core.trigger.ReactiveEngineBootstrap;
-import io.github.neoramm.deltapets.storage.spi.*;
+import io.github.neoramm.deltapets.storage.spi.PlayerStorageRecord;
+import io.github.neoramm.deltapets.storage.spi.SchemaMigrationPlan;
+import io.github.neoramm.deltapets.storage.spi.SerializerRegistry;
+import io.github.neoramm.deltapets.storage.spi.SessionLockService;
+import io.github.neoramm.deltapets.storage.spi.StorageRepository;
+import io.github.neoramm.deltapets.storage.spi.StorageSettings;
 import org.bukkit.Material;
+import org.bukkit.entity.Player;
 import org.bukkit.inventory.ItemStack;
 import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
@@ -28,10 +46,25 @@ import org.slf4j.Logger;
 import java.io.InputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
-import java.util.concurrent.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Function;
 import java.util.function.Predicate;
 
@@ -50,6 +83,7 @@ public final class DeltaPetsRuntime {
   private final @Nullable Function<String, @Nullable InputStream> resourceOpener;
   private final Function<ModuleServiceRegistry, @Nullable ReactiveEngineBootstrap> reactiveFactory;
   private final Function<SerializedPetData, ItemStack> eggItemFactory;
+  private final Function<UUID, @Nullable Player> playerLookup;
   private final int defaultMaxActiveSlots;
 
   private final ProviderRegistry providers = new ProviderRegistry();
@@ -60,6 +94,11 @@ public final class DeltaPetsRuntime {
   private final LangManager langManager = new LangManager();
   private final Map<UUID, CorePlayerProfile> profiles = new ConcurrentHashMap<>();
   private final Map<UUID, Long> activeJoinEpochs = new ConcurrentHashMap<>();
+  private final Map<UUID, CompletableFuture<Void>> pendingQuits = new ConcurrentHashMap<>();
+  private final Map<UUID, CompletableFuture<Void>> pendingHydrations = new ConcurrentHashMap<>();
+  private final Map<UUID, SessionLease> activeSessionLocks = new ConcurrentHashMap<>();
+  private final Map<UUID, ScheduledTaskHandle> entityTickTasks = new ConcurrentHashMap<>();
+  private final Set<String> migratedModules = ConcurrentHashMap.newKeySet();
   private final Set<UUID> packagingPets = ConcurrentHashMap.newKeySet();
   private final AtomicLong joinSequence = new AtomicLong();
   private final AtomicLong tickCounter = new AtomicLong();
@@ -75,6 +114,7 @@ public final class DeltaPetsRuntime {
   private volatile @Nullable StorageRepository storageRepository;
   private volatile @Nullable SessionLockService sessionLockService;
   private volatile @Nullable ReactiveEngineBootstrap reactiveBootstrap;
+  private volatile @Nullable ScheduledTaskHandle sessionLockHeartbeatTask;
   private volatile boolean started;
 
   private DeltaPetsRuntime(final Builder builder) {
@@ -88,13 +128,10 @@ public final class DeltaPetsRuntime {
     this.eggItemFactory = builder.eggItemFactory != null
       ? builder.eggItemFactory
       : data -> PetEggCodec.writeToBukkitItem(new ItemStack(Material.PLAYER_HEAD), data, serializers);
+    this.playerLookup = resolvePlayerLookup(builder.playerLookup, this.scheduler);
     this.defaultMaxActiveSlots = builder.defaultMaxActiveSlots;
 
-    this.tickPipeline = new PetTickPipeline(() -> this.scheduler.runGlobalTimer(
-      this::tickAllActivePets,
-      1L,
-      1L
-    ));
+    this.tickPipeline = new PetTickPipeline(this::startTickPipelineTask, logger);
     this.api = new CoreDeltaPetsAPI(
       providers,
       profiles::get,
@@ -112,9 +149,19 @@ public final class DeltaPetsRuntime {
       serializers,
       tickPipeline,
       serviceRegistry,
+      providers,
       this::clearModuleExtensionsAcrossRuntime,
       this::currentReactiveBindings
     );
+  }
+
+  private static Function<UUID, @Nullable Player> resolvePlayerLookup(
+    final @Nullable Function<UUID, @Nullable Player> explicit,
+    final SchedulerAdapter scheduler
+  ) {
+    if (explicit != null) return explicit;
+    if (scheduler instanceof final CoreSchedulerAdapter coreScheduler) return coreScheduler::findPlayer;
+    return PetTriggerDispatcher.defaultPlayerLookup();
   }
 
   /**
@@ -142,6 +189,9 @@ public final class DeltaPetsRuntime {
   public synchronized void start() {
     if (started) throw new IllegalStateException("DeltaPetsRuntime is already started");
 
+    if (resourceOpener != null) {
+      SelectiveResourceExtractor.extractIfMissing(dataDirectory, "modules.yml", resourceOpener);
+    }
     final ModulesConfig loadedModules = loadModulesConfig();
     this.modulesConfig = loadedModules;
     if (resourceOpener != null) {
@@ -170,6 +220,7 @@ public final class DeltaPetsRuntime {
       ? null
       : sessionLockFactory.apply(storageSettings);
     repo.initialize(migrationPlan.migrations()).join();
+    for (int i = 0; i < preparedModules.size(); i++) migratedModules.add(preparedModules.get(i).id());
 
     this.petCatalog = catalogLoader.loadDirectory(dataDirectory.resolve("pets"), loadedModules);
     this.langManager.loadDirectory(dataDirectory.resolve("lang"), loadedModules);
@@ -178,8 +229,12 @@ public final class DeltaPetsRuntime {
       final ReactiveEngineBootstrap bootstrap = reactiveFactory.apply(serviceRegistry);
       if (bootstrap != null) {
         this.reactiveBootstrap = bootstrap;
-        bootstrap.start();
+        bootstrap.bindRuntime(profiles::get, () -> raritiesConfig, playerLookup);
+        bootstrap.stageCatalog(petCatalog);
+        if (!bootstrap.isSharedMode()) bootstrap.start();
       }
+    } else {
+      ReactiveEngineBootstrap.prepareSharedMetaCoreIfAvailable();
     }
 
     try {
@@ -187,7 +242,8 @@ public final class DeltaPetsRuntime {
       final ReactiveEngineBootstrap bootstrap = this.reactiveBootstrap;
       if (bootstrap != null) {
         bootstrap.refreshOptionalProperties();
-        bootstrap.compileCatalog(petCatalog);
+        if (bootstrap.isSharedMode()) bootstrap.start();
+        else bootstrap.compileCatalog(petCatalog);
       }
     } catch (final RuntimeException | Error failure) {
       if (this.reactiveBootstrap != null) {
@@ -197,6 +253,7 @@ public final class DeltaPetsRuntime {
       throw failure;
     }
     tickPipeline.recompile();
+    startSessionLockHeartbeatIfNeeded();
     this.started = true;
   }
 
@@ -209,12 +266,25 @@ public final class DeltaPetsRuntime {
     final SessionLockService lockService = sessionLockService;
     final CoreConfig currentConfig = coreConfig;
     final long joinEpoch = joinSequence.incrementAndGet();
-    activeJoinEpochs.put(playerUuid, joinEpoch);
-    final AtomicBoolean lockAcquired = new AtomicBoolean();
+    final CompletableFuture<?>[] inFlightQuitRef = new CompletableFuture<?>[1];
+    activeJoinEpochs.compute(playerUuid, (ignoredKey, ignoredEpoch) -> {
+      inFlightQuitRef[0] = pendingQuits.get(playerUuid);
+      return joinEpoch;
+    });
+    final CompletableFuture<?> inFlightQuit = inFlightQuitRef[0];
+    final CompletableFuture<Void> quitWaitStep = inFlightQuit == null || inFlightQuit.isDone()
+      ? CompletableFuture.completedFuture(null)
+      : inFlightQuit.handle((ignored, err) -> null);
 
+    final AtomicBoolean lockAcquired = new AtomicBoolean();
     final CompletableFuture<Void> lockStep;
     if (lockService != null && currentConfig.syncMode() != CoreConfig.SyncMode.NONE) {
-      lockStep = lockService.awaitUnlock(playerUuid, currentConfig.sessionLockAwaitTimeoutMillis())
+      lockStep = quitWaitStep.thenCompose(ignored -> {
+          if (!isJoinStillActive(playerUuid, joinEpoch)) {
+            return CompletableFuture.failedFuture(new CancellationException("Player quit during join"));
+          }
+          return lockService.awaitUnlock(playerUuid, currentConfig.sessionLockAwaitTimeoutMillis());
+        })
         .thenCompose(unlocked -> {
           if (!isJoinStillActive(playerUuid, joinEpoch)) {
             return CompletableFuture.failedFuture(
@@ -228,22 +298,26 @@ public final class DeltaPetsRuntime {
           );
         })
         .thenAccept(acquired -> {
-          if (!acquired) {
+          if (!Boolean.TRUE.equals(acquired)) {
             throw new IllegalStateException("Failed to acquire session lock for " + playerUuid);
           }
           lockAcquired.set(true);
+          registerActiveSessionLease(playerUuid, joinEpoch);
         });
     } else {
-      lockStep = CompletableFuture.completedFuture(null);
+      lockStep = quitWaitStep;
     }
 
+    final AtomicReference<Set<String>> loadModulesRef = new AtomicReference<>(Set.of());
     return lockStep.thenCompose(ignored -> {
         if (!isJoinStillActive(playerUuid, joinEpoch)) {
           return CompletableFuture.failedFuture(
             new CancellationException("Player quit before profile load")
           );
         }
-        return repo.loadPlayer(playerUuid, moduleLifecycle.activeModules());
+        final Set<String> loadModules = moduleLifecycle.activeModules();
+        loadModulesRef.set(loadModules);
+        return repo.loadPlayer(playerUuid, loadModules);
       })
       .thenCompose(record -> {
         final CorePlayerProfile profile = record == null
@@ -255,7 +329,7 @@ public final class DeltaPetsRuntime {
           defaultMaxActiveSlots
         )
           : CorePlayerProfile.fromStorageRecord(record, defaultMaxActiveSlots, serializers);
-        if (tryAttachJoinedProfile(playerUuid, joinEpoch, profile)) {
+        if (tryAttachJoinedProfile(playerUuid, joinEpoch, profile, loadModulesRef.get())) {
           return CompletableFuture.completedFuture(profile);
         }
         return CompletableFuture.failedFuture(
@@ -267,7 +341,7 @@ public final class DeltaPetsRuntime {
         if (lockAcquired.get()
           && !activeJoinEpochs.containsKey(playerUuid)
           && !profiles.containsKey(playerUuid)) {
-          return releaseLockIfPresent(playerUuid).handle((ignored, releaseError) -> {
+          return releaseSessionLock(playerUuid).handle((ignored, releaseError) -> {
             final CompletableFuture<CorePlayerProfile> failed = new CompletableFuture<>();
             failed.completeExceptionally(error);
             return failed;
@@ -285,19 +359,59 @@ public final class DeltaPetsRuntime {
     Objects.requireNonNull(playerUuid, "playerUuid");
     final ReactiveEngineBootstrap bootstrap = reactiveBootstrap;
     if (bootstrap != null) bootstrap.onPlayerQuit(playerUuid);
+    cancelEntityTickTask(playerUuid);
 
+    final StorageRepository repo = storageRepository;
     final CorePlayerProfile[] removedRef = new CorePlayerProfile[1];
+    final CompletableFuture<?>[] previousQuitRef = new CompletableFuture<?>[1];
+    final AtomicReference<CompletableFuture<Void>> quitGateRef = new AtomicReference<>();
+    final CompletableFuture<?>[] hydrationRef = new CompletableFuture<?>[1];
+
     activeJoinEpochs.compute(playerUuid, (ignoredKey, ignoredEpoch) -> {
-      removedRef[0] = profiles.remove(playerUuid);
+      final CorePlayerProfile removed = profiles.remove(playerUuid);
+      removedRef[0] = removed;
+      hydrationRef[0] = pendingHydrations.remove(playerUuid);
+      if (removed != null && repo != null) {
+        final CompletableFuture<Void> gate = new CompletableFuture<>();
+        previousQuitRef[0] = pendingQuits.put(playerUuid, gate);
+        quitGateRef.set(gate);
+      } else {
+        previousQuitRef[0] = pendingQuits.get(playerUuid);
+      }
       return null;
     });
-    final CorePlayerProfile profile = removedRef[0];
-    final StorageRepository repo = storageRepository;
-    if (profile == null || repo == null) return releaseLockIfPresent(playerUuid);
 
-    profile.clearActivePets();
-    final PlayerStorageRecord record = profile.toStorageRecord(serializers);
-    return repo.savePlayer(record).thenCompose(ignored -> releaseLockIfPresent(playerUuid));
+    final CorePlayerProfile profile = removedRef[0];
+    final CompletableFuture<?> previousQuit = previousQuitRef[0];
+    if (profile == null || repo == null) {
+      if (previousQuit == null || previousQuit.isDone()) return releaseSessionLock(playerUuid);
+      return previousQuit.handle((ignored, err) -> null).thenCompose(ignored -> releaseSessionLock(playerUuid));
+    }
+
+    final CompletableFuture<Void> quitGate = quitGateRef.get();
+    final CompletableFuture<?> hydration = hydrationRef[0];
+    final CompletableFuture<Void> readyToSave = combineWaitFutures(previousQuit, hydration);
+
+    readyToSave.thenCompose(ignored -> {
+      final PlayerStorageRecord record = profile.toStorageRecord(serializers);
+      profile.clearActivePets();
+      return repo.savePlayer(record);
+    }).handle((ignored, saveError) -> {
+      if (saveError != null) logger.error("Failed to save player profile for {}", playerUuid, saveError);
+      return releaseSessionLock(playerUuid).whenComplete((ignoredRelease, releaseError) -> {
+        pendingQuits.remove(playerUuid, quitGate);
+        if (saveError != null) {
+          if (releaseError != null && releaseError != saveError) saveError.addSuppressed(releaseError);
+          quitGate.completeExceptionally(saveError);
+        } else if (releaseError != null) {
+          quitGate.completeExceptionally(releaseError);
+        } else {
+          quitGate.complete(null);
+        }
+      });
+    });
+
+    return quitGate;
   }
 
   /**
@@ -335,36 +449,64 @@ public final class DeltaPetsRuntime {
     Objects.requireNonNull(newModulesConfig, "newModulesConfig");
     if (!started) throw new IllegalStateException("DeltaPetsRuntime is not started");
 
+    final ModulesConfig previousModulesConfig = this.modulesConfig;
+    final PetCatalogLoader.Catalog previousCatalog = this.petCatalog;
+    final LangManager.LocaleSnapshot previousLangState = this.langManager.snapshotState();
+    final Set<String> previousActiveIds = moduleLifecycle.activeModules();
+    final ReactiveEngineBootstrap previousBootstrap = this.reactiveBootstrap;
+
     if (resourceOpener != null) {
       SelectiveResourceExtractor.extractDefaults(dataDirectory, newModulesConfig, resourceOpener);
     }
-    final PetCatalogLoader.Catalog nextCatalog = catalogLoader.loadDirectory(
+
+    final ModuleLifecycleManager.PreparedReload prepared = moduleLifecycle.prepareReload(newModulesConfig);
+    applyNewModuleMigrations(prepared.newModules());
+
+    final PetCatalogLoader.Catalog rawNextCatalog = catalogLoader.loadDirectory(
       dataDirectory.resolve("pets"),
       newModulesConfig
     );
+    final Map<CorePetSpecies, PetCatalogLoader.SpeciesDefinition> previousDefinitions = new IdentityHashMap<>();
+    final PetCatalogLoader.Catalog nextCatalog = reconcileCatalogSpecies(
+      previousCatalog,
+      rawNextCatalog,
+      previousDefinitions
+    );
+
+    this.modulesConfig = newModulesConfig;
+    this.petCatalog = nextCatalog;
+    this.langManager.loadDirectory(dataDirectory.resolve("lang"), newModulesConfig);
+
     final boolean reactiveNeeded = ReactiveEngineBootstrap.isRequired(newModulesConfig, nextCatalog);
     ReactiveEngineBootstrap createdBootstrap = null;
     if (reactiveNeeded && this.reactiveBootstrap == null) {
       createdBootstrap = reactiveFactory.apply(serviceRegistry);
       if (createdBootstrap != null) {
         this.reactiveBootstrap = createdBootstrap;
-        createdBootstrap.start();
+        createdBootstrap.bindRuntime(profiles::get, () -> raritiesConfig, playerLookup);
+        createdBootstrap.stageCatalog(nextCatalog);
+        if (!createdBootstrap.isSharedMode()) createdBootstrap.start();
       }
+    } else if (this.reactiveBootstrap != null) {
+      this.reactiveBootstrap.stageCatalog(nextCatalog);
     }
 
     try {
-      moduleLifecycle.reload(newModulesConfig);
+      moduleLifecycle.reload(prepared);
     } catch (final RuntimeException | Error failure) {
+      this.modulesConfig = previousModulesConfig;
+      restoreSpeciesDefinitions(previousDefinitions);
+      this.petCatalog = previousCatalog;
+      this.langManager.restoreState(previousLangState);
       if (createdBootstrap != null) {
         createdBootstrap.shutdown();
-        this.reactiveBootstrap = null;
+        this.reactiveBootstrap = previousBootstrap;
+      } else if (this.reactiveBootstrap != null) {
+        this.reactiveBootstrap.stageCatalog(previousCatalog);
+        this.reactiveBootstrap.refreshOptionalProperties();
       }
       throw failure;
     }
-
-    this.modulesConfig = newModulesConfig;
-    this.petCatalog = nextCatalog;
-    this.langManager.loadDirectory(dataDirectory.resolve("lang"), newModulesConfig);
 
     final ReactiveEngineBootstrap activeBootstrap = this.reactiveBootstrap;
     if (!reactiveNeeded && activeBootstrap != null) {
@@ -372,8 +514,15 @@ public final class DeltaPetsRuntime {
       this.reactiveBootstrap = null;
     } else if (activeBootstrap != null) {
       activeBootstrap.refreshOptionalProperties();
-      activeBootstrap.compileCatalog(nextCatalog);
+      if (createdBootstrap != null && activeBootstrap.isSharedMode()) {
+        activeBootstrap.start();
+        if (!activeBootstrap.wasSessionLoadedSinceStart()) activeBootstrap.compileCatalog(nextCatalog);
+      } else {
+        activeBootstrap.compileCatalog(nextCatalog);
+      }
     }
+
+    hydrateNewlyEnabledModulesForOnlinePlayers(previousActiveIds, moduleLifecycle.activeModules());
   }
 
   /**
@@ -489,6 +638,12 @@ public final class DeltaPetsRuntime {
     started = false;
     activeJoinEpochs.clear();
     packagingPets.clear();
+    final ScheduledTaskHandle heartbeat = sessionLockHeartbeatTask;
+    if (heartbeat != null) {
+      heartbeat.cancel();
+      sessionLockHeartbeatTask = null;
+    }
+    cancelAllEntityTickTasks();
     try {
       flushOnlineProfiles();
     } finally {
@@ -503,6 +658,10 @@ public final class DeltaPetsRuntime {
         storageRepository = null;
       }
       sessionLockService = null;
+      activeSessionLocks.clear();
+      pendingHydrations.clear();
+      pendingQuits.clear();
+      migratedModules.clear();
       profiles.clear();
       providers.clear();
     }
@@ -592,12 +751,215 @@ public final class DeltaPetsRuntime {
     );
   }
 
+  private ScheduledTaskHandle startTickPipelineTask() {
+    final ScheduledTaskHandle globalTask = scheduler.runGlobalTimer(this::tickAllActivePets, 1L, 1L);
+    return new ScheduledTaskHandle() {
+      @Override
+      public void cancel() {
+        globalTask.cancel();
+        cancelAllEntityTickTasks();
+      }
+
+      @Override
+      public boolean isCancelled() {
+        return globalTask.isCancelled();
+      }
+    };
+  }
+
   private void tickAllActivePets() {
     if (tickPipeline.isEmpty()) return;
     final long currentTick = tickCounter.incrementAndGet();
-    for (final CorePlayerProfile profile : profiles.values()) {
-      tickPipeline.tickAll(profile.activePets(), currentTick);
+    if (!scheduler.isFolia()) {
+      for (final CorePlayerProfile profile : profiles.values()) {
+        final List<ActivePet> activePets = profile.activePets();
+        if (!activePets.isEmpty()) tickPipeline.tickAll(activePets, currentTick);
+      }
+      return;
     }
+    reconcileFoliaEntityTickTasks();
+  }
+
+  private void reconcileFoliaEntityTickTasks() {
+    if (!entityTickTasks.isEmpty()) {
+      for (final Map.Entry<UUID, ScheduledTaskHandle> entry : entityTickTasks.entrySet()) {
+        final UUID playerUuid = entry.getKey();
+        final ScheduledTaskHandle handle = entry.getValue();
+        if (!profiles.containsKey(playerUuid) || handle.isCancelled()) {
+          if (entityTickTasks.remove(playerUuid, handle)) handle.cancel();
+        }
+      }
+    }
+    for (final CorePlayerProfile profile : profiles.values()) {
+      final UUID playerUuid = profile.playerUuid();
+      if (profile.activePets().isEmpty()) {
+        cancelEntityTickTask(playerUuid);
+        continue;
+      }
+      final ScheduledTaskHandle existing = entityTickTasks.get(playerUuid);
+      if (existing != null && !existing.isCancelled()) continue;
+      final Player owner = playerLookup.apply(playerUuid);
+      if (owner == null) continue;
+      final ScheduledTaskHandle[] ref = new ScheduledTaskHandle[1];
+      final ScheduledTaskHandle handle = scheduler.runEntityTimer(
+        owner,
+        () -> tickProfileOnEntityThread(profile, ref),
+        1L,
+        1L,
+        () -> cancelEntityTickTask(playerUuid)
+      );
+      ref[0] = handle;
+      if (handle.isCancelled() || profiles.get(playerUuid) != profile) {
+        handle.cancel();
+        continue;
+      }
+      final ScheduledTaskHandle previous = entityTickTasks.put(playerUuid, handle);
+      if (previous != null && previous != handle) previous.cancel();
+      if (profiles.get(playerUuid) != profile || tickPipeline.isEmpty()) {
+        if (entityTickTasks.remove(playerUuid, handle)) handle.cancel();
+      }
+    }
+  }
+
+  private void tickProfileOnEntityThread(
+    final CorePlayerProfile profile,
+    final ScheduledTaskHandle[] handleRef
+  ) {
+    final UUID playerUuid = profile.playerUuid();
+    if (!started || tickPipeline.isEmpty() || profiles.get(playerUuid) != profile) {
+      final ScheduledTaskHandle handle = handleRef[0];
+      if (handle != null && entityTickTasks.remove(playerUuid, handle)) handle.cancel();
+      return;
+    }
+    final List<ActivePet> activePets = profile.activePets();
+    if (!activePets.isEmpty()) tickPipeline.tickAll(activePets, tickCounter.get());
+  }
+
+  private void cancelEntityTickTask(final UUID playerUuid) {
+    final ScheduledTaskHandle removed = entityTickTasks.remove(playerUuid);
+    if (removed != null) removed.cancel();
+  }
+
+  private void cancelAllEntityTickTasks() {
+    if (entityTickTasks.isEmpty()) return;
+    for (final Map.Entry<UUID, ScheduledTaskHandle> entry : entityTickTasks.entrySet()) {
+      if (entityTickTasks.remove(entry.getKey(), entry.getValue())) entry.getValue().cancel();
+    }
+  }
+
+  private void applyNewModuleMigrations(final List<FeatureModule> newModules) {
+    if (newModules.isEmpty()) return;
+    final Set<String> unmigratedIds = new LinkedHashSet<>(newModules.size() * 2);
+    for (int i = 0; i < newModules.size(); i++) {
+      final String id = newModules.get(i).id();
+      if (!migratedModules.contains(id)) unmigratedIds.add(id);
+    }
+    if (unmigratedIds.isEmpty()) return;
+    final List<SchemaMigration> migrations = moduleLifecycle.collectMigrations(newModules);
+    final SchemaMigrationPlan plan = SchemaMigrationPlan.forActiveModules(migrations, unmigratedIds);
+    if (!plan.isEmpty()) requireStartedRepository().initialize(plan.migrations()).join();
+    migratedModules.addAll(unmigratedIds);
+  }
+
+  private static PetCatalogLoader.Catalog reconcileCatalogSpecies(
+    final PetCatalogLoader.Catalog previousCatalog,
+    final PetCatalogLoader.Catalog rawNextCatalog,
+    final Map<CorePetSpecies, PetCatalogLoader.SpeciesDefinition> previousDefinitions
+  ) {
+    if (previousCatalog.size() == 0 || rawNextCatalog.size() == 0) return rawNextCatalog;
+    boolean anyReused = false;
+    final List<PetCatalogLoader.LoadedPet> reconciled = new ArrayList<>(rawNextCatalog.size());
+    for (final PetCatalogLoader.LoadedPet entry : rawNextCatalog.entries()) {
+      final PetSpecies prev = previousCatalog.find(entry.species().id());
+      if (prev instanceof final CorePetSpecies prevCore
+        && entry.species() instanceof final CorePetSpecies nextCore) {
+        previousDefinitions.put(prevCore, prevCore.definition());
+        prevCore.updateDefinition(nextCore.definition());
+        reconciled.add(new PetCatalogLoader.LoadedPet(
+          prevCore,
+          entry.moduleSections(),
+          entry.placeholdersNode(),
+          entry.triggersNode(),
+          entry.skippedSections()
+        ));
+        anyReused = true;
+      } else {
+        reconciled.add(entry);
+      }
+    }
+    return anyReused ? PetCatalogLoader.Catalog.of(reconciled) : rawNextCatalog;
+  }
+
+  private static void restoreSpeciesDefinitions(
+    final Map<CorePetSpecies, PetCatalogLoader.SpeciesDefinition> previousDefinitions
+  ) {
+    for (final Map.Entry<CorePetSpecies, PetCatalogLoader.SpeciesDefinition> entry : previousDefinitions.entrySet()) {
+      entry.getKey().updateDefinition(entry.getValue());
+    }
+  }
+
+  private void hydrateNewlyEnabledModulesForOnlinePlayers(
+    final Set<String> previousActiveIds,
+    final Set<String> currentActiveIds
+  ) {
+    if (profiles.isEmpty() || storageRepository == null || currentActiveIds.isEmpty()) return;
+    final Set<String> diff = filterDiffModulesWithSerializers(previousActiveIds, currentActiveIds);
+    if (diff.isEmpty()) return;
+    for (final CorePlayerProfile profile : profiles.values()) hydrateProfileAsync(profile.playerUuid(), profile, diff);
+  }
+
+  private Set<String> filterDiffModulesWithSerializers(
+    final Set<String> baselineIds,
+    final Set<String> currentIds
+  ) {
+    if (serializers.isEmpty()) return Set.of();
+    final Collection<ModuleDataSerializer<?>> registered = serializers.serializers();
+    Set<String> diff = null;
+    for (final String id : currentIds) {
+      if (baselineIds.contains(id) || !hasRegisteredSerializerForModule(registered, id)) continue;
+      if (diff == null) diff = new LinkedHashSet<>(4);
+      diff.add(id);
+    }
+    return diff == null ? Set.of() : Collections.unmodifiableSet(diff);
+  }
+
+  private static boolean hasRegisteredSerializerForModule(
+    final Collection<ModuleDataSerializer<?>> registered,
+    final String moduleId
+  ) {
+    for (final ModuleDataSerializer<?> serializer : registered) {
+      if (moduleId.equals(serializer.key().moduleId())) return true;
+    }
+    return false;
+  }
+
+  private void hydrateProfileAsync(
+    final UUID playerUuid,
+    final CorePlayerProfile profile,
+    final Set<String> targetModules
+  ) {
+    final StorageRepository repo = storageRepository;
+    if (repo == null || targetModules.isEmpty()) return;
+    final CompletableFuture<Void> loadFuture;
+    try {
+      loadFuture = repo.loadPlayer(playerUuid, targetModules)
+        .thenAccept(record -> {
+          if (record != null) profile.mergeModulePayloads(record, targetModules, serializers);
+        })
+        .exceptionally(error -> {
+          logger.error("Failed to hydrate newly enabled module data for {}", playerUuid, error);
+          return null;
+        });
+    } catch (final RuntimeException | Error failure) {
+      logger.error("Failed to start hydration for {}", playerUuid, failure);
+      return;
+    }
+    if (loadFuture.isDone()) return;
+    pendingHydrations.compute(playerUuid, (ignoredKey, existing) -> {
+      if (existing == null || existing.isDone()) return loadFuture;
+      return CompletableFuture.allOf(existing, loadFuture);
+    });
+    loadFuture.whenComplete((ignored, err) -> pendingHydrations.remove(playerUuid, loadFuture));
   }
 
   private void clearModuleExtensionsAcrossRuntime(final String moduleId) {
@@ -609,10 +971,20 @@ public final class DeltaPetsRuntime {
     return started && Long.valueOf(expectedEpoch).equals(activeJoinEpochs.get(playerUuid));
   }
 
+  private void registerActiveSessionLease(final UUID playerUuid, final long expectedEpoch) {
+    activeJoinEpochs.compute(playerUuid, (ignoredKey, currentEpoch) -> {
+      if (started && currentEpoch != null && currentEpoch == expectedEpoch) {
+        activeSessionLocks.put(playerUuid, new SessionLease(expectedEpoch));
+      }
+      return currentEpoch;
+    });
+  }
+
   private boolean tryAttachJoinedProfile(
     final UUID playerUuid,
     final long expectedEpoch,
-    final CorePlayerProfile profile
+    final CorePlayerProfile profile,
+    final Set<String> loadModulesSnapshot
   ) {
     final boolean[] attached = new boolean[1];
     activeJoinEpochs.compute(playerUuid, (ignoredKey, currentEpoch) -> {
@@ -623,7 +995,73 @@ public final class DeltaPetsRuntime {
       }
       return currentEpoch;
     });
-    return attached[0];
+    if (!attached[0]) return false;
+    final Set<String> missedModules = filterDiffModulesWithSerializers(
+      loadModulesSnapshot,
+      moduleLifecycle.activeModules()
+    );
+    if (!missedModules.isEmpty()) hydrateProfileAsync(playerUuid, profile, missedModules);
+    return true;
+  }
+
+  private void startSessionLockHeartbeatIfNeeded() {
+    final SessionLockService lockService = sessionLockService;
+    final CoreConfig currentConfig = coreConfig;
+    if (lockService == null || currentConfig.syncMode() == CoreConfig.SyncMode.NONE) return;
+    final long intervalMillis = Math.max(1L, currentConfig.sessionLockTtlMillis() / 3L);
+    this.sessionLockHeartbeatTask = scheduler.runAsyncTimer(
+      this::renewActiveSessionLocks,
+      intervalMillis,
+      intervalMillis
+    );
+  }
+
+  private void renewActiveSessionLocks() {
+    if (!started || activeSessionLocks.isEmpty()) return;
+    final SessionLockService lockService = sessionLockService;
+    final CoreConfig currentConfig = coreConfig;
+    if (lockService == null || currentConfig.syncMode() == CoreConfig.SyncMode.NONE) return;
+    final String serverId = currentConfig.serverId();
+    final long ttlMillis = currentConfig.sessionLockTtlMillis();
+    for (final Map.Entry<UUID, SessionLease> entry : activeSessionLocks.entrySet()) {
+      final UUID playerUuid = entry.getKey();
+      final SessionLease lease = entry.getValue();
+      final CompletableFuture<Void> gate = lease.tryBeginRenewal();
+      if (gate == null) continue;
+      final CompletableFuture<Boolean> renewal;
+      try {
+        renewal = lockService.acquireLock(playerUuid, serverId, ttlMillis);
+      } catch (final RuntimeException | Error failure) {
+        lease.finishRenewal(gate);
+        logger.warn("Failed to renew session lock for {}", playerUuid, failure);
+        continue;
+      }
+      renewal.whenComplete((acquired, error) -> {
+        lease.finishRenewal(gate);
+        if (error != null) {
+          logger.warn("Failed to renew session lock for {}", playerUuid, error);
+        } else if (!Boolean.TRUE.equals(acquired) && !lease.isReleased()) {
+          logger.warn("Lost session lock ownership for {} during heartbeat renewal", playerUuid);
+          activeSessionLocks.remove(playerUuid, lease);
+        }
+      });
+    }
+  }
+
+  private static CompletableFuture<Void> combineWaitFutures(
+    final @Nullable CompletableFuture<?> first,
+    final @Nullable CompletableFuture<?> second
+  ) {
+    final boolean waitFirst = first != null && !first.isDone();
+    final boolean waitSecond = second != null && !second.isDone();
+    if (!waitFirst && !waitSecond) return CompletableFuture.completedFuture(null);
+    if (waitFirst && waitSecond) {
+      return CompletableFuture.allOf(
+        first.handle((ignored, err) -> null),
+        second.handle((ignored, err) -> null)
+      );
+    }
+    return waitFirst ? first.handle((ignored, err) -> null) : second.handle((ignored, err) -> null);
   }
 
   private static SerializedPetData withPackagedFlag(final SerializedPetData preview) {
@@ -652,24 +1090,51 @@ public final class DeltaPetsRuntime {
     );
   }
 
+  private CompletableFuture<Void> releaseSessionLock(final UUID playerUuid) {
+    final SessionLease lease = activeSessionLocks.remove(playerUuid);
+    if (lease == null) return releaseLockIfPresent(playerUuid);
+    final CompletableFuture<Void> inFlight = lease.markReleased();
+    if (inFlight == null || inFlight.isDone()) return releaseLockIfPresent(playerUuid);
+    return inFlight.handle((ignored, err) -> null).thenCompose(ignored -> releaseLockIfPresent(playerUuid));
+  }
+
   private CompletableFuture<Void> releaseLockIfPresent(final UUID playerUuid) {
     final SessionLockService lockService = sessionLockService;
     if (lockService == null || coreConfig.syncMode() == CoreConfig.SyncMode.NONE) {
       return CompletableFuture.completedFuture(null);
     }
-    return lockService.releaseLock(playerUuid, coreConfig.serverId());
+    try {
+      return lockService.releaseLock(playerUuid, coreConfig.serverId());
+    } catch (final RuntimeException | Error failure) {
+      return CompletableFuture.failedFuture(failure);
+    }
   }
 
   private void flushOnlineProfiles() {
     final StorageRepository repo = storageRepository;
-    if (repo == null || profiles.isEmpty()) return;
-    final List<CompletableFuture<Void>> pending = new ArrayList<>(profiles.size());
+    if (repo == null) return;
+    final List<CompletableFuture<Void>> pending = new ArrayList<>(profiles.size() + pendingQuits.size());
     for (final CorePlayerProfile profile : profiles.values()) {
-      profile.clearActivePets();
-      final PlayerStorageRecord record = profile.toStorageRecord(serializers);
       final UUID playerUuid = profile.playerUuid();
-      pending.add(repo.savePlayer(record).thenCompose(ignored -> releaseLockIfPresent(playerUuid)));
+      final CompletableFuture<Void> hydration = pendingHydrations.remove(playerUuid);
+      final CompletableFuture<Void> ready = hydration == null || hydration.isDone()
+        ? CompletableFuture.completedFuture(null)
+        : hydration.handle((ignored, err) -> null);
+      pending.add(ready.thenCompose(ignored -> {
+        final PlayerStorageRecord record = profile.toStorageRecord(serializers);
+        profile.clearActivePets();
+        return repo.savePlayer(record);
+      }).handle((ignored, saveError) -> {
+        if (saveError != null) logger.error("Failed to flush profile for {}", playerUuid, saveError);
+        return releaseSessionLock(playerUuid).whenComplete((ignoredRel, relError) -> {
+          if (relError != null) logger.warn("Failed to release session lock for {}", playerUuid, relError);
+        });
+      }).thenCompose(Function.identity()));
     }
+    for (final CompletableFuture<Void> inFlightQuit : pendingQuits.values()) {
+      pending.add(inFlightQuit.handle((ignored, err) -> null));
+    }
+    if (pending.isEmpty()) return;
     awaitBounded(CompletableFuture.allOf(pending.toArray(new CompletableFuture<?>[0])), "profile flush");
   }
 
@@ -729,6 +1194,7 @@ public final class DeltaPetsRuntime {
     private @Nullable Function<String, @Nullable InputStream> resourceOpener;
     private Function<ModuleServiceRegistry, @Nullable ReactiveEngineBootstrap> reactiveFactory = ignored -> null;
     private @Nullable Function<SerializedPetData, ItemStack> eggItemFactory;
+    private @Nullable Function<UUID, @Nullable Player> playerLookup;
     private int defaultMaxActiveSlots = 1;
 
     private Builder(
@@ -784,6 +1250,16 @@ public final class DeltaPetsRuntime {
     }
 
     /**
+     * Configures an explicit player entity lookup used by Folia region ticks and reactive owner resolution.
+     */
+    public @NotNull Builder playerLookup(
+      final @NotNull Function<UUID, @Nullable Player> playerLookup
+    ) {
+      this.playerLookup = Objects.requireNonNull(playerLookup, "playerLookup");
+      return this;
+    }
+
+    /**
      * Sets the default maximum active summon slot capacity allocated for newly loaded player profiles.
      */
     public @NotNull Builder defaultMaxActiveSlots(final int defaultMaxActiveSlots) {
@@ -797,6 +1273,43 @@ public final class DeltaPetsRuntime {
      */
     public @NotNull DeltaPetsRuntime build() {
       return new DeltaPetsRuntime(this);
+    }
+  }
+
+  private static final class SessionLease {
+
+    private final long epoch;
+    private boolean renewing;
+    private boolean released;
+    private @Nullable CompletableFuture<Void> renewalGate;
+
+    private SessionLease(final long epoch) {
+      this.epoch = epoch;
+    }
+
+    private synchronized @Nullable CompletableFuture<Void> tryBeginRenewal() {
+      if (released || renewing) return null;
+      renewing = true;
+      final CompletableFuture<Void> gate = new CompletableFuture<>();
+      this.renewalGate = gate;
+      return gate;
+    }
+
+    private void finishRenewal(final CompletableFuture<Void> gate) {
+      synchronized (this) {
+        renewing = false;
+        if (renewalGate == gate) renewalGate = null;
+      }
+      gate.complete(null);
+    }
+
+    private synchronized @Nullable CompletableFuture<Void> markReleased() {
+      released = true;
+      return renewalGate;
+    }
+
+    private synchronized boolean isReleased() {
+      return released;
     }
   }
 }

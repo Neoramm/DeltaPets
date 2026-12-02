@@ -7,7 +7,13 @@ import org.jetbrains.annotations.Unmodifiable;
 import java.io.Reader;
 import java.io.StringReader;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.Collections;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * Selective module and hook activation configuration loaded from {@code modules.yml}.
@@ -172,21 +178,22 @@ public record ModulesConfig(
    */
   public boolean isModuleEnabled(final @NotNull String moduleId) {
     Objects.requireNonNull(moduleId, "moduleId");
-    if (profile != Profile.CUSTOM) return profile.defaultModules().contains(moduleId);
-    return Boolean.TRUE.equals(modules.get(moduleId));
+    final Boolean override = modules.get(moduleId);
+    if (override != null) return override;
+    return profile.defaultModules().contains(moduleId);
   }
 
   /**
    * Returns an immutable set containing the identifiers of every currently enabled module.
    */
   public @NotNull @Unmodifiable Set<String> enabledModules() {
-    if (profile != Profile.CUSTOM) return profile.defaultModules();
-    if (modules.isEmpty()) return Set.of();
-    final Set<String> enabled = new LinkedHashSet<>();
+    if (modules.isEmpty()) return profile.defaultModules();
+    final Set<String> enabled = new LinkedHashSet<>(profile.defaultModules());
     for (final Map.Entry<String, Boolean> entry : modules.entrySet()) {
       if (Boolean.TRUE.equals(entry.getValue())) enabled.add(entry.getKey());
+      else enabled.remove(entry.getKey());
     }
-    return Collections.unmodifiableSet(enabled);
+    return enabled.isEmpty() ? Set.of() : Collections.unmodifiableSet(enabled);
   }
 
   /**

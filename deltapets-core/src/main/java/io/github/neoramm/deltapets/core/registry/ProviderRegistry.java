@@ -15,7 +15,14 @@ import org.jetbrains.annotations.NotNull;
 import org.jetbrains.annotations.Nullable;
 import org.jetbrains.annotations.UnmodifiableView;
 
-import java.util.*;
+import java.util.Arrays;
+import java.util.Comparator;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.UUID;
 
 /**
  * Thread-safe adapter registry maintaining immutable snapshot arrays for zero-allocation hot-path queries.
@@ -49,7 +56,18 @@ public final class ProviderRegistry {
    * Registers a renderer factory under {@code id}.
    */
   public void registerRenderer(final @NotNull String id, final @NotNull PetRendererFactory factory) {
-    renderers.register(id, factory);
+    renderers.register(null, id, factory);
+  }
+
+  /**
+   * Registers a renderer factory owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerRenderer(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull PetRendererFactory factory
+  ) {
+    renderers.register(requireValidModuleId(ownerModuleId), id, factory);
   }
 
   /**
@@ -75,7 +93,18 @@ public final class ProviderRegistry {
    * Registers a pet animation provider under {@code id}.
    */
   public void registerPetAnimator(final @NotNull String id, final @NotNull PetAnimationProvider provider) {
-    petAnimators.register(id, provider);
+    petAnimators.register(null, id, provider);
+  }
+
+  /**
+   * Registers a pet animation provider owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerPetAnimator(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull PetAnimationProvider provider
+  ) {
+    petAnimators.register(requireValidModuleId(ownerModuleId), id, provider);
   }
 
   /**
@@ -96,7 +125,18 @@ public final class ProviderRegistry {
    * Registers a player animation provider under {@code id}.
    */
   public void registerPlayerAnimator(final @NotNull String id, final @NotNull PlayerAnimationProvider provider) {
-    playerAnimators.register(id, provider);
+    playerAnimators.register(null, id, provider);
+  }
+
+  /**
+   * Registers a player animation provider owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerPlayerAnimator(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull PlayerAnimationProvider provider
+  ) {
+    playerAnimators.register(requireValidModuleId(ownerModuleId), id, provider);
   }
 
   /**
@@ -117,7 +157,18 @@ public final class ProviderRegistry {
    * Registers an experience source adapter under {@code id}, ordered by priority.
    */
   public void registerXpSource(final @NotNull String id, final @NotNull XpSourceAdapter adapter) {
-    xpSources.register(id, adapter);
+    xpSources.register(null, id, adapter);
+  }
+
+  /**
+   * Registers an experience source adapter owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerXpSource(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull XpSourceAdapter adapter
+  ) {
+    xpSources.register(requireValidModuleId(ownerModuleId), id, adapter);
   }
 
   /**
@@ -131,7 +182,18 @@ public final class ProviderRegistry {
    * Registers a currency provider under {@code id}.
    */
   public void registerCurrency(final @NotNull String id, final @NotNull CurrencyProvider provider) {
-    currencies.register(id, provider);
+    currencies.register(null, id, provider);
+  }
+
+  /**
+   * Registers a currency provider owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerCurrency(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull CurrencyProvider provider
+  ) {
+    currencies.register(requireValidModuleId(ownerModuleId), id, provider);
   }
 
   /**
@@ -152,7 +214,18 @@ public final class ProviderRegistry {
    * Registers a protection provider under {@code id}.
    */
   public void registerProtection(final @NotNull String id, final @NotNull ProtectionProvider provider) {
-    protections.register(id, provider);
+    protections.register(null, id, provider);
+  }
+
+  /**
+   * Registers a protection provider owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerProtection(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull ProtectionProvider provider
+  ) {
+    protections.register(requireValidModuleId(ownerModuleId), id, provider);
   }
 
   /**
@@ -166,7 +239,18 @@ public final class ProviderRegistry {
    * Registers a boost provider under {@code id}.
    */
   public void registerBoostProvider(final @NotNull String id, final @NotNull BoostProvider provider) {
-    boosts.register(id, provider);
+    boosts.register(null, id, provider);
+  }
+
+  /**
+   * Registers a boost provider owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerBoostProvider(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull BoostProvider provider
+  ) {
+    boosts.register(requireValidModuleId(ownerModuleId), id, provider);
   }
 
   /**
@@ -202,7 +286,18 @@ public final class ProviderRegistry {
    * Registers a placeholder provider under {@code id}.
    */
   public void registerPlaceholderProvider(final @NotNull String id, final @NotNull PetPlaceholderProvider provider) {
-    placeholders.register(id, provider);
+    placeholders.register(null, id, provider);
+  }
+
+  /**
+   * Registers a placeholder provider owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerPlaceholderProvider(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull PetPlaceholderProvider provider
+  ) {
+    placeholders.register(requireValidModuleId(ownerModuleId), id, provider);
   }
 
   /**
@@ -216,7 +311,18 @@ public final class ProviderRegistry {
    * Registers a custom item resolver under {@code id}.
    */
   public void registerCustomItemResolver(final @NotNull String id, final @NotNull CustomItemResolver resolver) {
-    customItemResolvers.register(id, resolver);
+    customItemResolvers.register(null, id, resolver);
+  }
+
+  /**
+   * Registers a custom item resolver owned by {@code ownerModuleId} under {@code id}.
+   */
+  public void registerCustomItemResolver(
+    final @NotNull String ownerModuleId,
+    final @NotNull String id,
+    final @NotNull CustomItemResolver resolver
+  ) {
+    customItemResolvers.register(requireValidModuleId(ownerModuleId), id, resolver);
   }
 
   /**
@@ -224,6 +330,22 @@ public final class ProviderRegistry {
    */
   public @NotNull @UnmodifiableView List<CustomItemResolver> customItemResolvers() {
     return customItemResolvers.view();
+  }
+
+  /**
+   * Unregisters every provider across all categories that belongs to {@code moduleId}.
+   */
+  public void unregisterModule(final @NotNull String moduleId) {
+    requireValidModuleId(moduleId);
+    renderers.unregisterModule(moduleId);
+    petAnimators.unregisterModule(moduleId);
+    playerAnimators.unregisterModule(moduleId);
+    xpSources.unregisterModule(moduleId);
+    currencies.unregisterModule(moduleId);
+    protections.unregisterModule(moduleId);
+    boosts.unregisterModule(moduleId);
+    placeholders.unregisterModule(moduleId);
+    customItemResolvers.unregisterModule(moduleId);
   }
 
   /**
@@ -241,10 +363,16 @@ public final class ProviderRegistry {
     customItemResolvers.clear();
   }
 
+  private static String requireValidModuleId(final String moduleId) {
+    Objects.requireNonNull(moduleId, "ownerModuleId");
+    if (moduleId.isBlank()) throw new IllegalArgumentException("ownerModuleId must not be blank");
+    return moduleId;
+  }
+
   private static final class ProviderSlot<T> {
 
     private final Object writeLock = new Object();
-    private final Map<String, T> byId = new LinkedHashMap<>();
+    private final Map<String, OwnedProvider<T>> byId = new LinkedHashMap<>();
     private final T[] emptyArray;
     private final @Nullable Comparator<T> comparator;
     private volatile T[] snapshot;
@@ -256,12 +384,12 @@ public final class ProviderRegistry {
       this.snapshot = emptyArray;
     }
 
-    private void register(final String id, final T provider) {
+    private void register(final @Nullable String ownerModuleId, final String id, final T provider) {
       Objects.requireNonNull(id, "id");
       Objects.requireNonNull(provider, "provider");
       if (id.isBlank()) throw new IllegalArgumentException("provider id must not be blank");
       synchronized (writeLock) {
-        byId.put(id, provider);
+        byId.put(id, new OwnedProvider<>(ownerModuleId, provider));
         refreshLocked();
       }
     }
@@ -269,17 +397,33 @@ public final class ProviderRegistry {
     private boolean unregister(final String id) {
       Objects.requireNonNull(id, "id");
       synchronized (writeLock) {
-        final T removed = byId.remove(id);
+        final OwnedProvider<T> removed = byId.remove(id);
         if (removed == null) return false;
         refreshLocked();
         return true;
       }
     }
 
+    private void unregisterModule(final String moduleId) {
+      synchronized (writeLock) {
+        if (byId.isEmpty()) return;
+        boolean removed = false;
+        final Iterator<Map.Entry<String, OwnedProvider<T>>> iterator = byId.entrySet().iterator();
+        while (iterator.hasNext()) {
+          if (moduleId.equals(iterator.next().getValue().ownerModuleId())) {
+            iterator.remove();
+            removed = true;
+          }
+        }
+        if (removed) refreshLocked();
+      }
+    }
+
     private @Nullable T find(final String id) {
       Objects.requireNonNull(id, "id");
       synchronized (writeLock) {
-        return byId.get(id);
+        final OwnedProvider<T> entry = byId.get(id);
+        return entry == null ? null : entry.provider();
       }
     }
 
@@ -306,10 +450,15 @@ public final class ProviderRegistry {
         unmodifiableView = List.of();
         return;
       }
-      final T[] next = byId.values().toArray(emptyArray);
+      final T[] next = Arrays.copyOf(emptyArray, byId.size());
+      int index = 0;
+      for (final OwnedProvider<T> entry : byId.values()) next[index++] = entry.provider();
       if (comparator != null && next.length > 1) Arrays.sort(next, comparator);
       snapshot = next;
       unmodifiableView = List.of(next);
     }
+  }
+
+  private record OwnedProvider<T>(@Nullable String ownerModuleId, T provider) {
   }
 }

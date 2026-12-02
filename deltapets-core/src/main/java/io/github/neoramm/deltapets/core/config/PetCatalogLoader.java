@@ -1,6 +1,18 @@
 package io.github.neoramm.deltapets.core.config;
 
-import io.github.neoramm.deltapets.api.model.*;
+import io.github.neoramm.deltapets.api.model.BedrockFallbackDefinition;
+import io.github.neoramm.deltapets.api.model.EntityAppearanceData;
+import io.github.neoramm.deltapets.api.model.HologramDefinition;
+import io.github.neoramm.deltapets.api.model.PetArchetype;
+import io.github.neoramm.deltapets.api.model.PetMovementMode;
+import io.github.neoramm.deltapets.api.model.PetRarity;
+import io.github.neoramm.deltapets.api.model.PetRenderBackend;
+import io.github.neoramm.deltapets.api.model.PetSpecies;
+import io.github.neoramm.deltapets.api.model.PhysicsDefinition;
+import io.github.neoramm.deltapets.api.model.RenderDefinition;
+import io.github.neoramm.deltapets.api.model.SkinDefinition;
+import io.github.neoramm.deltapets.api.model.TrailDefinition;
+import io.github.neoramm.deltapets.api.model.VisualDefinition;
 import io.github.neoramm.deltapets.core.config.YamlStreamReader.YamlMap;
 import io.github.neoramm.deltapets.core.model.CorePetSpecies;
 import io.github.neoramm.triggerengine.core.config.ConfigNode;
@@ -16,7 +28,16 @@ import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.Collections;
+import java.util.EnumSet;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 import java.util.function.Function;
 
 /**
@@ -111,7 +132,6 @@ public final class PetCatalogLoader {
     Objects.requireNonNull(reader, "reader");
     Objects.requireNonNull(modules, "modules");
 
-    final boolean reactiveEnabled = modules.hasAnyReactiveModule();
     final boolean levellingEnabled = modules.isModuleEnabled(ModulesConfig.FEATURE_RPG_PROGRESSION);
     final boolean combatEnabled = modules.isModuleEnabled(ModulesConfig.FEATURE_RPG_COMBAT);
     final boolean backpackEnabled = modules.isModuleEnabled(ModulesConfig.FEATURE_BACKPACK_PICKUP);
@@ -121,7 +141,7 @@ public final class PetCatalogLoader {
     final boolean cosmeticsEnabled = modules.isModuleEnabled(ModulesConfig.FEATURE_COSMETICS_ACTIONS);
 
     final Set<String> skipped = new LinkedHashSet<>();
-    final Map<String, ConfigNode> capturedNodes = reactiveEnabled ? new LinkedHashMap<>(4) : null;
+    final Map<String, ConfigNode> capturedNodes = new LinkedHashMap<>(4);
 
     final YamlMap root = YamlStreamReader.parseSelectiveMap(
       sourceName,
@@ -130,8 +150,7 @@ public final class PetCatalogLoader {
         key,
         levellingEnabled,
         combatEnabled || backpackEnabled || careEnabled,
-        economyEnabled,
-        reactiveEnabled
+        economyEnabled
       ),
       (final String parent, final String key) -> shouldParseNestedSection(
         parent,
@@ -142,7 +161,7 @@ public final class PetCatalogLoader {
         cosmeticsEnabled
       ),
       skipped,
-      reactiveEnabled ? REACTIVE_NODE_KEYS : null,
+      REACTIVE_NODE_KEYS,
       capturedNodes
     );
 
@@ -168,12 +187,8 @@ public final class PetCatalogLoader {
       "speciesFactory must not return null"
     );
     final Map<String, Object> moduleSections = collectEnabledSections(root);
-    final ConfigNode placeholdersNode = capturedNodes == null
-      ? null
-      : normalizeReactiveNode(capturedNodes.get("placeholders"));
-    final ConfigNode triggersNode = capturedNodes == null
-      ? null
-      : normalizeReactiveNode(capturedNodes.get("triggers"));
+    final ConfigNode placeholdersNode = normalizeReactiveNode(capturedNodes.get("placeholders"));
+    final ConfigNode triggersNode = normalizeReactiveNode(capturedNodes.get("triggers"));
 
     return new LoadedPet(species, moduleSections, placeholdersNode, triggersNode, skipped);
   }
@@ -189,14 +204,12 @@ public final class PetCatalogLoader {
     final String key,
     final boolean levellingEnabled,
     final boolean anyRpgEnabled,
-    final boolean economyEnabled,
-    final boolean reactiveEnabled
+    final boolean economyEnabled
   ) {
     return switch (key) {
       case "levelling" -> levellingEnabled;
       case "rpg" -> anyRpgEnabled;
       case "economy" -> economyEnabled;
-      case "placeholders", "triggers" -> reactiveEnabled;
       default -> true;
     };
   }
